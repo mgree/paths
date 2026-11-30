@@ -8,7 +8,8 @@ and <name>.vl.json to the output directory.
 Times are per call, and all are read from the session's histograms, so each
 is within a bucket of the true value. A median alone hides the long tails, so
 the figures show whole distributions as quantile dots, or show P50 with P99
-and the slowest call beside it.
+and the slowest call beside it. Every figure shows both filesystems together,
+told apart by shape (or, in the CDF, by dashes), since they behave the same.
 
 The main figures show one strategy of each family: the -beneath strategy of
 each pair that differs only in semantics. The supplementary figure in-root
@@ -26,7 +27,9 @@ import math
 import random
 from collections import defaultdict
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import altair as alt
 import vl_convert as vlc
@@ -47,20 +50,32 @@ FAMILIES = {
     "openat2": "#ee7fac",
     "openat2-walk": "#008a17",
 }
+# The order targets appear in: tmpfs first, as the one with no storage under it.
+TARGETS = ["tmpfs", "ext4"]
+# Each target's shape, wherever a figure shows both.
+TARGET_SHAPES = ["circle", "square"]
+
 INK = "#191919"
+SECONDARY_INK = "#666666"
 GRID = "#e7e7e7"
+# Axis lines, and the reference rules drawn across a plot.
+RULE_INK = "#c2c2c2"
+# The fill of a key's box, which hides the grid behind it.
+BOX_FILL = "#ffffff"
 # The ink for a label that names an error: the palette's critical red, dark
 # enough to read on the pale red background.
 ERROR_INK = "#dc3c3d"
-# About how wide one character of a 13-point bold title, and of an 11-point
-# key's words, is, in pixels.
-TITLE_CHAR_WIDTH = 7.5
-KEY_SMALL_CHAR_WIDTH = 5.6
-KEY_CHAR_WIDTH = 6.2
 # The background behind results that are failures: the pale red the
 # palette's surfaces allow, which a label always accompanies.
 FAIL_BACKGROUND = "#fbebeb"
-SECONDARY_INK = "#666666"
+# About how wide one character is, in pixels: of a 13-point bold title, of an
+# 11-point key's words, and of a 10-point inset key's words.
+TITLE_CHAR_WIDTH = 7.5
+KEY_CHAR_WIDTH = 6.2
+KEY_SMALL_CHAR_WIDTH = 5.6
+
+
+# --- the session's data ------------------------------------------------------
 
 
 def family(strategy: str) -> tuple[str, str]:
@@ -75,7 +90,8 @@ def family(strategy: str) -> tuple[str, str]:
 def rows(records: list[dict]) -> list[dict]:
     """Return a row for each target, cell and strategy in a session: its
     settings, its family, whether its calls open the file or fail the cell's
-    fixture, and its P50, P99 and slowest call over all its runs."""
+    fixture, its P50, P99, slowest call and geometric mean over all its runs,
+    and the histogram they come from."""
     header = records[0]
     cells = {cell_name(c): c for c in header["cells"]}
     groups: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
@@ -105,10 +121,6 @@ def rows(records: list[dict]) -> list[dict]:
                 "p50": p50,
                 "p99": p99,
                 "max": slowest,
-                # The arithmetic mean time per call, exact, from the driver's
-                # own totals; and the geometric mean, from the histogram.
-                "arith_mean": sum(r["time_ns"] for r in runs)
-                / sum(o["count"] for r in runs for o in r["outcomes"]),
                 "geomean": geomean(hist),
                 "hist": hist,
             }
@@ -132,14 +144,78 @@ def geomean(hist: list[list[int]]) -> float:
     return math.exp(logs / total)
 
 
+def _geometric_mean(values: list[float]) -> float:
+    return math.exp(sum(math.log(v) for v in values) / len(values))
+
+
 def values(picked: list[dict]) -> alt.Data:
     """Return picked rows as a chart's data, without their histograms, which
-    only the CDF uses and which would make every spec far bigger."""
+    would make every spec far bigger."""
     return alt.Data(values=[{k: v for k, v in r.items() if k != "hist"} for r in picked])
 
 
-# The order targets appear in: tmpfs first, as the one with no storage under it.
-TARGETS = ["tmpfs", "ext4"]
+def _with_slowdowns(picked: list[dict]) -> list[dict]:
+    """Return picked with each row's slowdown: its geometric mean over
+    string-concat's, on the same target in the same cell, with a label such as
+    "×2.4" for it; and its slowdown at P99, its P99 over string-concat's."""
+    base = {(r["target"], r["cell"]): r for r in picked if r["family"] == "string-concat"}
+    out = []
+    for r in picked:
+        b = base[r["target"], r["cell"]]
+        slowdown = r["geomean"] / b["geomean"]
+        label = "×1" if r["family"] == "string-concat" else f"×{slowdown:.1f}"
+        out.append({**r, "slowdown": slowdown, "p99_slowdown": r["p99"] / b["p99"], "label": label})
+    return out
+
+
+@dataclass(frozen=True)
+class Sweep:
+    """One sweep's rows, ready to draw: the -beneath strategies' rows in its
+    cells; each row's level, whose name may hold a line break, marked by "|";
+    the levels in order; what the levels are, for an axis; the sweep's name,
+    for a title; and the settings it holds fixed."""
+
+    rows: list[dict]
+    level: Callable[[dict], str]
+    levels: list[str]
+    measure: str
+    name: str
+    fixed: str
+
+
+def depth_sweep(data: list[dict]) -> Sweep:
+    """Return the depth sweep, without its level past PATH_MAX, whose long
+    names make it a different kind of cell."""
+    picked = [
+        r for r in data
+        if "depth" in r["sweeps"] and r["names"] is None and r["semantics"] == "beneath"
+    ]  # fmt: skip
+
+    def level(r: dict) -> str:
+        return str(r["depth"])
+
+    levels = [str(d) for d in sorted({r["depth"] for r in picked})]
+    return Sweep(
+        picked, level, levels, "directories on the path", "depth", "working set half the L3"
+    )
+
+
+def working_set_sweep(data: list[dict]) -> Sweep:
+    """Return the working-set sweep, smallest working set first."""
+    picked = [r for r in data if "working-set" in r["sweeps"] and r["semantics"] == "beneath"]
+
+    def level(r: dict) -> str:
+        return f"{r['working_set']}|{r['entries']:,}"
+
+    levels = list(dict.fromkeys(level(r) for r in sorted(picked, key=lambda r: r["entries"])))
+    return Sweep(picked, level, levels, "working set (entries)", "working set", "depth 16")
+
+
+# A label expression that breaks a level's name into lines at each "|".
+LINE_BREAKS = "split(datum.label, '|')"
+
+
+# --- scales, encodings and legends -------------------------------------------
 
 
 def _family_color(legend: alt.Legend | None = None) -> alt.Color:
@@ -153,19 +229,18 @@ def _family_color(legend: alt.Legend | None = None) -> alt.Color:
     )
 
 
-def _boxed_legend(families: list[str], offset: int = 12) -> alt.Legend:
-    """Return a legend for families inside a panel's top-left corner, offset
-    pixels from its edges, on a white box with a hairline border, so the grid
-    doesn't show through behind it."""
+def _target_shape(legend: alt.Legend | None = None) -> alt.Shape:
+    """Return the shape encoding for targets, with legend, or with none."""
+    return alt.Shape(
+        "target:N", scale=alt.Scale(domain=TARGETS, range=TARGET_SHAPES), legend=legend
+    )
+
+
+def _boxed_legend(**options: Any) -> alt.Legend:
+    """Return an untitled legend on a white box with a hairline border, so the
+    grid doesn't show through behind it, placed as options say."""
     return alt.Legend(
-        title=None,
-        values=families,
-        orient="top-left",
-        offset=offset,
-        fillColor="#ffffff",
-        strokeColor=GRID,
-        padding=6,
-        cornerRadius=2,
+        title=None, fillColor=BOX_FILL, strokeColor=GRID, padding=6, cornerRadius=2, **options
     )
 
 
@@ -197,19 +272,55 @@ def _log_scale(values: list[float]) -> tuple[alt.Scale, alt.Axis]:
     return alt.Scale(type="log", domain=domain, nice=False), alt.Axis(values=_log_ticks(domain))
 
 
-# A glyph in a key: given a function that places marks at (x, y) points, the
-# glyph's left edge and its width, return the marks that draw it.
-Glyph = Callable[[Callable[[list[tuple[float, float]]], alt.Chart], float, float], list[alt.Chart]]
+# --- keys and headings -------------------------------------------------------
+
+# A function that places marks at (x, y) points in a key.
+Placer = Callable[[list[tuple[float, float]]], alt.Chart]
+# A glyph in a key: given a placer, the glyph's left edge and its width,
+# return the marks that draw it.
+Glyph = Callable[[Placer, float, float], list[alt.Chart]]
+
+
+def _point_glyph(
+    size: float = 60, filled: bool = True, shape: str = "circle", color: str = SECONDARY_INK
+) -> Glyph:
+    """Return a glyph that is one point in the middle of its width."""
+
+    def draw(at: Placer, x: float, w: float) -> list[alt.Chart]:
+        point = at([(x + w / 2, 0.5)]).mark_point(
+            filled=filled, size=size, shape=shape, strokeWidth=1.5, color=color, opacity=1
+        )
+        return [point]
+
+    return draw
+
+
+def _line_glyph(width: float, dash: list[int] | None = None, point: Glyph | None = None) -> Glyph:
+    """Return a glyph that is a line across its width, with point, if given,
+    on top of it."""
+
+    def draw(at: Placer, x: float, w: float) -> list[alt.Chart]:
+        line = at([(x, 0.5), (x + w, 0.5)]).mark_line(
+            strokeWidth=width, strokeDash=dash or [1, 0], color=SECONDARY_INK
+        )
+        return [line] + (point(at, x, w) if point else [])
+
+    return draw
+
+
+def _tick_glyph(at: Placer, x: float, w: float) -> list[alt.Chart]:
+    """Draw a black tick, as at a geometric mean."""
+    return [at([(x + w / 2, 0.5)]).mark_tick(orient="vertical", size=12, thickness=2, color=INK)]
 
 
 def key_row(
     entries: list[tuple[Glyph, str]], columns: int | None = None
 ) -> alt.LayerChart | alt.FacetChart:
-    """Return a key: each entry's glyph in gray, then its words. Entries run in
-    one row, or, with columns, fill a grid of that many columns row by row,
-    each column as wide as its longest entry. Entries are spaced by the length
-    of their words, so short ones leave no wide gaps. Gray keeps the key from
-    suggesting a family."""
+    """Return a key: each entry's glyph, then its words. Entries run in one
+    row, or, with columns, fill a grid of that many columns row by row, each
+    column as wide as its longest entry. Entries are spaced by the length of
+    their words, so short ones leave no wide gaps. Glyphs are gray, so the key
+    doesn't suggest a family."""
     glyph, gap, row_height = 30, 18, 18
     columns = columns or len(entries)
     rows = math.ceil(len(entries) / columns)
@@ -224,9 +335,9 @@ def key_row(
     x = alt.X("x:Q", scale=alt.Scale(domain=[0, width]), axis=None)
     y = alt.Y("y:Q", scale=alt.Scale(domain=[0, rows]), axis=None)
 
-    def placer(row: int) -> Callable[[list[tuple[float, float]]], alt.Chart]:
-        """Return a function that places marks within row, where a glyph's y
-        runs from 0 at the row's bottom to 1 at its top."""
+    def placer(row: int) -> Placer:
+        """Return a placer for row, where a glyph's y runs from 0 at the row's
+        bottom to 1 at its top."""
         bottom = rows - 1 - row
 
         def at(points: list[tuple[float, float]]) -> alt.Chart:
@@ -249,25 +360,9 @@ def key_row(
     return alt.layer(*marks, text, width=width, height=height)
 
 
-def key() -> alt.LayerChart | alt.FacetChart:
-    """Return a key to the three marks that show a time along a time axis
-    that runs left to right: a dot at P50, a line from P50 to P99, and a
-    right-pointing triangle at the slowest call."""
-    gray = SECONDARY_INK
-
-    def p50(at: Callable, x: float, w: float) -> list[alt.Chart]:
-        return [at([(x + w / 2, 0.5)]).mark_point(filled=True, size=60, color=gray)]
-
-    def p99(at: Callable, x: float, w: float) -> list[alt.Chart]:
-        return [at([(x, 0.5), (x + w, 0.5)]).mark_line(strokeWidth=1, color=gray)]
-
-    def slowest(at: Callable, x: float, w: float) -> list[alt.Chart]:
-        mark = at([(x + w / 2, 0.5)]).mark_point(
-            shape="triangle-right", filled=False, size=50, color=gray
-        )
-        return [mark]
-
-    return key_row([(p50, "P50"), (p99, "P50 to P99"), (slowest, "slowest call (PMAX)")])
+def _target_entries(size: float) -> list[tuple[Glyph, str]]:
+    """Return a key's entries for the targets' shapes, drawn at size."""
+    return [(_point_glyph(size, shape=s), t) for s, t in zip(TARGET_SHAPES, TARGETS, strict=True)]
 
 
 def headed(
@@ -283,168 +378,6 @@ def headed(
         .properties(width=TITLE_CHAR_WIDTH * len(title), height=18)
     )
     return alt.vconcat(alt.hconcat(heading, legend, spacing=40), body)
-
-
-def _with_slowdowns(picked: list[dict]) -> list[dict]:
-    """Return picked with each row's slowdown: its geometric mean over
-    string-concat's, on the same target in the same cell, with a label such as
-    "×2.4" for it; and its slowdown at P99, its P99 over string-concat's."""
-    base = {
-        (r["target"], r["cell"]): r["geomean"] for r in picked if r["family"] == "string-concat"
-    }
-    base_p99 = {
-        (r["target"], r["cell"]): r["p99"] for r in picked if r["family"] == "string-concat"
-    }
-    out = []
-    for r in picked:
-        slowdown = r["geomean"] / base[r["target"], r["cell"]]
-        label = "×1" if r["family"] == "string-concat" else f"×{slowdown:.1f}"
-        p99 = r["p99"] / base_p99[r["target"], r["cell"]]
-        out.append({**r, "slowdown": slowdown, "p99_slowdown": p99, "label": label})
-    return out
-
-
-# How many quantile dots each row of the dot figure has: each stands for an
-# equal share of the calls.
-DOTS = 200
-
-
-def quantile_dots(
-    picked: list[dict],
-    level: Callable[[dict], str],
-    levels: list[str],
-    levels_title: str,
-    title: str,
-) -> alt.FacetChart:
-    """Return a quantile dot plot for each family in each of picked's cells:
-    DOTS dots at evenly spaced quantiles of its calls, so that they crowd
-    where calls are common and thin out in the tail, as one dot per call
-    would. Cells are panels, one row of panels per level (level names a row's
-    cell, levels gives their order) and a column per target. Each family's row
-    marks its geometric mean with a black tick, and gives its slowdown against
-    string-concat at the row's right end. Every panel shares one log scale for
-    time, so levels compare directly."""
-    picked = _with_slowdowns(picked)
-    # A fixed vertical jitter for each dot, the same in every row and every
-    # drawing, so the figure doesn't change from one drawing to the next.
-    jitter = random.Random(0)
-    offsets = [jitter.uniform(-0.35, 0.35) for _ in range(DOTS)]
-    dots = []
-    for r in picked:
-        for i, offset in enumerate(offsets):
-            # Rounded, since thousands of dots go into the spec.
-            dots.append(
-                {
-                    "kind": "dot",
-                    "target": r["target"],
-                    "level": level(r),
-                    "family": r["family"],
-                    "ns": round(quantile(r["hist"], (i + 0.5) / DOTS)),
-                    "jitter": round(offset, 3),
-                }
-            )
-    # The dots stop at the 99.75th percentile, so the scale fits them alone.
-    scale, axis = _log_scale([d["ns"] for d in dots])
-    right_edge = _log_domain([d["ns"] for d in dots])[1]
-    y = alt.Y(
-        "family:N",
-        sort=list(FAMILIES),
-        title=None,
-        axis=alt.Axis(labelColor=INK),
-        scale=alt.Scale(paddingInner=0.1),
-    )
-    x = alt.X("ns:Q", scale=scale, axis=axis, title="time per call (ns)")
-    # One dataset holds the dots and each row's means, told apart by kind: a
-    # faceted chart's layers must share their data.
-    points = (
-        alt.Chart()
-        .transform_filter(alt.datum.kind == "dot")
-        .mark_circle(size=14, opacity=0.35)
-        .encode(
-            x=x,
-            y=y,
-            yOffset=alt.YOffset("jitter:Q", scale=alt.Scale(domain=[-0.5, 0.5]), title=None),
-            color=_family_color(),
-        )
-    )
-    means = alt.Chart().transform_filter(alt.datum.kind == "mean")
-    ticks = means.mark_tick(color=INK, thickness=2, size=16).encode(
-        x=alt.X("geomean:Q", scale=scale),
-        y=y,
-        tooltip=[
-            "strategy:N",
-            "target:N",
-            "level:N",
-            alt.Tooltip("geomean:Q", format=",.0f", title="geometric mean (ns)"),
-            alt.Tooltip("slowdown:Q", format=".2f"),
-        ],
-    )
-    labels = means.mark_text(align="right", baseline="middle", fontSize=10, color=INK).encode(
-        x=alt.datum(right_edge), y=y, text="label:N"
-    )
-    rows = [
-        {
-            "kind": "mean",
-            "level": level(r),
-            **{k: r[k] for k in ("target", "family", "strategy", "geomean", "slowdown", "label")},
-        }
-        for r in picked
-    ]
-    return (
-        alt.layer(points, ticks, labels, data=alt.Data(values=dots + rows))
-        .properties(width=420, height=150)
-        .facet(
-            row=alt.Row(
-                "level:N",
-                sort=levels,
-                title=levels_title,
-                header=alt.Header(labelColor=INK, labelAngle=0, labelAlign="left"),
-            ),
-            column=alt.Column("target:N", sort=TARGETS, title=None),
-        )
-        .properties(
-            title=alt.Title(
-                title,
-                subtitle="every dot is 0.5% of the calls; black tick: geometric mean; at right: "
-                "its slowdown against string-concat; openat2 and openat2-walk coincide",
-                offset=12,
-            )
-        )
-    )
-
-
-def depth_dots(data: list[dict]) -> alt.FacetChart:
-    """Return the depth sweep's quantile dots, a row of panels per depth."""
-    picked = [
-        r for r in data
-        if "depth" in r["sweeps"] and r["names"] is None and r["semantics"] == "beneath"
-    ]  # fmt: skip
-    depths = [str(d) for d in sorted({r["depth"] for r in picked})]
-    return quantile_dots(
-        picked,
-        lambda r: str(r["depth"]),
-        depths,
-        "directories on the path",
-        "Time per call at each depth (working set half the L3)",
-    )
-
-
-def working_set(data: list[dict]) -> alt.FacetChart:
-    """Return the working-set sweep's quantile dots, a row of panels per
-    working set, smallest first."""
-    picked = [r for r in data if "working-set" in r["sweeps"] and r["semantics"] == "beneath"]
-
-    def level(r: dict) -> str:
-        return f"{r['working_set']}: {r['entries']:,} entries"
-
-    levels = [level(r) for r in sorted(picked, key=lambda r: r["entries"])]
-    return quantile_dots(
-        picked,
-        level,
-        list(dict.fromkeys(levels)),
-        "working set",
-        "Time per call at each working set (depth 16)",
-    )
 
 
 # A glyph in an inset key: the mark to draw ("point" or "tick") and its
@@ -498,7 +431,7 @@ def inset_key(
 
     box = (
         alt.Chart(alt.Data(values=[{}]))
-        .mark_rect(fill="#ffffff", stroke=GRID, cornerRadius=2)
+        .mark_rect(fill=BOX_FILL, stroke=GRID, cornerRadius=2)
         .encode(x=alt.value(left), x2=alt.value(right), y=alt.value(top), y2=alt.value(bottom))
     )
     marks: list[alt.Chart] = [box]
@@ -531,11 +464,14 @@ def inset_key(
     return marks
 
 
-# The width of the slowdown figure's plot, in pixels.
+# --- slowdowns -----------------------------------------------------------------
+
+SLOWDOWNS_WIDTH = 560
+# Tall enough that a row's label below its ticks and the next row's label
+# above its own don't meet.
 SLOWDOWNS_HEIGHT = 300
 # The area of the dots for each depth, smallest at the shallowest.
 DEPTH_SIZES = (8, 30, 90, 220)
-SLOWDOWNS_WIDTH = 560
 
 
 def slowdowns(data: list[dict]) -> alt.LayerChart | alt.FacetChart:
@@ -545,25 +481,14 @@ def slowdowns(data: list[dict]) -> alt.LayerChart | alt.FacetChart:
     the calls, and hollow ones slowdowns at P99. Ticks mark each row's
     geometric mean of each kind, the summary for ratios, whose answer doesn't
     depend on which strategy is ×1."""
-    picked = [
-        r for r in _with_slowdowns(
-            [
-                r for r in data
-                if "depth" in r["sweeps"] and r["names"] is None and r["semantics"] == "beneath"
-            ]
-        )
-        if r["family"] != "string-concat"
-    ]  # fmt: skip
+    picked = [r for r in _with_slowdowns(depth_sweep(data).rows) if r["family"] != "string-concat"]
     families = [f for f in FAMILIES if f != "string-concat"]
     depths = sorted({r["depth"] for r in picked})
-
-    def gmean(values: list[float]) -> float:
-        return math.exp(sum(math.log(v) for v in values) / len(values))
-
     means = []
     for f in families:
         mine = [r for r in picked if r["family"] == f]
-        g, g99 = gmean([r["slowdown"] for r in mine]), gmean([r["p99_slowdown"] for r in mine])
+        g = _geometric_mean([r["slowdown"] for r in mine])
+        g99 = _geometric_mean([r["p99_slowdown"] for r in mine])
         means.append(
             {
                 "family": f,
@@ -578,11 +503,6 @@ def slowdowns(data: list[dict]) -> alt.LayerChart | alt.FacetChart:
     ticks_at = [t for t in (1, 1.5, 2, 3, 5, 8, 12) if domain[0] <= t <= domain[1]]
     x_axis = alt.Axis(values=ticks_at, format="~g", labelExpr="'×' + datum.label")
     y = alt.Y("family:N", sort=families, title=None, axis=alt.Axis(labelColor=INK))
-    shape = alt.Shape(
-        "target:N",
-        scale=alt.Scale(domain=TARGETS, range=["circle", "square"]),
-        legend=None,
-    )
     # Each dot's area comes from DEPTH_SIZES, drawn as is. A size scale
     # would be a point scale here, which spreads the depths between the first
     # two areas and ignores the rest, so the dots wouldn't match the key.
@@ -597,50 +517,42 @@ def slowdowns(data: list[dict]) -> alt.LayerChart | alt.FacetChart:
         alt.Tooltip("slowdown:Q", format=".2f", title="slowdown in geometric mean"),
         alt.Tooltip("p99_slowdown:Q", format=".2f", title="slowdown at P99"),
     ]
-    cells = alt.Chart(values(picked))
+    cells = alt.Chart(values(picked)).encode(
+        y=y, color=_family_color(), shape=_target_shape(), size=size, tooltip=tooltip
+    )
     filled = cells.mark_point(filled=True, opacity=0.7).encode(
         x=alt.X(
             "slowdown:Q",
             scale=scale,
             axis=x_axis,
             title="time per call as a multiple of string-concat's",
-        ),
-        y=y,
-        color=_family_color(),
-        shape=shape,
-        size=size,
-        tooltip=tooltip,
+        )
     )
     hollow = cells.mark_point(filled=False, opacity=0.8, strokeWidth=1.5).encode(
-        x=alt.X("p99_slowdown:Q", scale=scale),
-        y=y,
-        color=_family_color(),
-        shape=shape,
-        size=size,
-        tooltip=tooltip,
+        x=alt.X("p99_slowdown:Q", scale=scale)
     )
-    summary = alt.Chart(alt.Data(values=means))
-    tick = summary.mark_tick(color=INK, thickness=2, size=22).encode(
-        x=alt.X("slowdown:Q", scale=scale), y=y
-    )
+    summary = alt.Chart(alt.Data(values=means)).encode(y=y)
+    at_mean = alt.X("slowdown:Q", scale=scale)
+    at_p99 = alt.X("p99_slowdown:Q", scale=scale)
+    tick = summary.mark_tick(color=INK, thickness=2, size=22).encode(x=at_mean)
     hollow_tick = summary.mark_tick(
         color=INK, filled=False, thickness=4, size=22, strokeWidth=1.2
-    ).encode(x=alt.X("p99_slowdown:Q", scale=scale), y=y)
+    ).encode(x=at_p99)
     # Each row's geometric mean is written above its filled tick, and its
     # geometric mean at P99 below its hollow one, so the two stay apart even
     # where the ticks almost meet.
     labels = summary.mark_text(baseline="bottom", dy=-12, fontSize=9, color=INK).encode(
-        x=alt.X("slowdown:Q", scale=scale), y=y, text="label:N"
+        x=at_mean, text="label:N"
     )
     p99_labels = summary.mark_text(baseline="top", dy=12, fontSize=9, color=INK).encode(
-        x=alt.X("p99_slowdown:Q", scale=scale), y=y, text="p99_label:N"
+        x=at_p99, text="p99_label:N"
     )
-    one = alt.Chart(alt.Data(values=[{"slowdown": 1.0}]))
-    rule = one.mark_rule(color="#c2c2c2", strokeWidth=1).encode(x=alt.X("slowdown:Q", scale=scale))
+    one = alt.Chart(alt.Data(values=[{"slowdown": 1.0}])).encode(x=at_mean)
+    rule = one.mark_rule(color=RULE_INK, strokeWidth=1)
     # The rule is string-concat's own row, at ×1, so it's labeled with its
     # name, just above the plot.
     rule_label = one.mark_text(baseline="bottom", dy=-4, fontSize=10, color=SECONDARY_INK).encode(
-        x=alt.X("slowdown:Q", scale=scale), y=alt.value(0), text=alt.value("string-concat")
+        y=alt.value(0), text=alt.value("string-concat")
     )
     # The key goes inside the plot, in its bottom-right corner, which is empty:
     # the bottom rows' dots end well short of it, and the walk's row is above.
@@ -656,13 +568,12 @@ def slowdowns(data: list[dict]) -> alt.LayerChart | alt.FacetChart:
                       "row mean, P99")]),
             ("depth", [(("point", {"filled": True, "size": a, "color": gray}), str(d))
                        for a, d in zip(DEPTH_SIZES, depths, strict=True)]),
-            ("filesystem", [(("point", {"filled": True, "size": 60, "color": gray, "shape": sh}), t)
-                            for sh, t in (("circle", "tmpfs"), ("square", "ext4"))]),
+            ("filesystem", [(("point", {"filled": True, "size": 60, "color": gray, "shape": s}), t)
+                            for s, t in zip(TARGET_SHAPES, TARGETS, strict=True)]),
         ],
         right=SLOWDOWNS_WIDTH - 6,
         bottom=SLOWDOWNS_HEIGHT - 6,
     )  # fmt: skip
-    # Tall enough that a row's label below and the next row's above don't meet.
     return alt.layer(
         rule, rule_label, hollow, filled, hollow_tick, tick, labels, p99_labels, *inset
     ).properties(
@@ -678,76 +589,329 @@ def slowdowns(data: list[dict]) -> alt.LayerChart | alt.FacetChart:
     )
 
 
+# --- quantile dots -------------------------------------------------------------
+
+# How many quantile dots each family has on each target in each cell: each
+# stands for an equal share of the calls.
+DOTS = 200
+DOTS_WIDTH = 560
+DOTS_HEIGHT = 230
+# The width of the column of slowdowns to the right of each panel.
+DOTS_LABEL_WIDTH = 40
+
+
+def quantile_dots(sweep: Sweep) -> alt.VConcatChart:
+    """Return a quantile dot plot for each family in each of a sweep's cells:
+    DOTS dots at evenly spaced quantiles of its calls, so that they crowd
+    where calls are common and thin out in the tail, as one dot per call
+    would. Each level is a panel, with a row per family. Both targets share a
+    row: the first target's dots, as circles, fill its top half, and the
+    second's, as squares, its bottom half, so the two compare directly. Each
+    half marks its geometric mean with a black tick and gives its slowdown
+    against string-concat to the right of the panel. Every panel shares one
+    log scale for time, so levels compare directly."""
+    picked = _with_slowdowns(sweep.rows)
+    # Where each target's half of a row is centered, as a share of the row.
+    center = dict(zip(TARGETS, (-0.22, 0.22), strict=True))
+    # A fixed vertical jitter for each dot, the same in every row and every
+    # drawing, so the figure doesn't change from one drawing to the next.
+    jitter = random.Random(0)
+    offsets = [jitter.uniform(-0.18, 0.18) for _ in range(DOTS)]
+    # One dataset holds the dots and each half row's mean, told apart by kind:
+    # a faceted chart's layers must share their data.
+    dots = []
+    for r in picked:
+        for i, offset in enumerate(offsets):
+            # Rounded, since thousands of dots go into the spec.
+            dots.append(
+                {
+                    "kind": "dot",
+                    "target": r["target"],
+                    "level": sweep.level(r),
+                    "family": r["family"],
+                    "ns": round(quantile(r["hist"], (i + 0.5) / DOTS)),
+                    "offset": round(center[r["target"]] + offset, 3),
+                }
+            )
+    means = [
+        {
+            "kind": "mean",
+            "level": sweep.level(r),
+            "offset": center[r["target"]],
+            **{k: r[k] for k in ("target", "family", "strategy", "geomean", "slowdown", "label")},
+        }
+        for r in picked
+    ]
+    # The dots stop at the 99.75th percentile, so the scale fits them alone.
+    scale, axis = _log_scale([d["ns"] for d in dots])
+    y = alt.Y(
+        "family:N",
+        sort=list(FAMILIES),
+        title=None,
+        axis=alt.Axis(labelColor=INK),
+        scale=alt.Scale(paddingInner=0.1),
+    )
+    y_offset = alt.YOffset("offset:Q", scale=alt.Scale(domain=[-0.5, 0.5]), title=None)
+    points = (
+        alt.Chart()
+        .transform_filter(alt.datum.kind == "dot")
+        .mark_point(filled=True, size=14, opacity=0.35)
+        .encode(
+            x=alt.X("ns:Q", scale=scale, axis=axis, title="time per call (ns)"),
+            y=y,
+            yOffset=y_offset,
+            shape=_target_shape(),
+            color=_family_color(),
+        )
+    )
+    halves = alt.Chart().transform_filter(alt.datum.kind == "mean").encode(y=y, yOffset=y_offset)
+    ticks = halves.mark_tick(color=INK, thickness=2, size=9).encode(
+        x=alt.X("geomean:Q", scale=scale),
+        tooltip=[
+            "strategy:N",
+            "target:N",
+            "level:N",
+            alt.Tooltip("geomean:Q", format=",.0f", title="geometric mean (ns)"),
+            alt.Tooltip("slowdown:Q", format=".2f"),
+        ],
+    )
+    labels = halves.mark_text(align="right", baseline="middle", fontSize=10, color=INK).encode(
+        x=alt.value(DOTS_WIDTH + DOTS_LABEL_WIDTH), text="label:N"
+    )
+    key = key_row(
+        [
+            (_point_glyph(40, shape=TARGET_SHAPES[0]), f"{TARGETS[0]}, top half of each row"),
+            (_point_glyph(40, shape=TARGET_SHAPES[1]), f"{TARGETS[1]}, bottom half"),
+            (_tick_glyph, "geometric mean"),
+        ]
+    )
+    panels = (
+        alt.layer(points, ticks, labels, data=alt.Data(values=dots + means))
+        .properties(width=DOTS_WIDTH, height=DOTS_HEIGHT)
+        .facet(
+            row=alt.Row(
+                "level:N",
+                sort=sweep.levels,
+                title=sweep.measure,
+                header=alt.Header(
+                    labelColor=INK, labelAngle=-90, labelAlign="center", labelExpr=LINE_BREAKS
+                ),
+            )
+        )
+    )
+    return alt.vconcat(key, panels).properties(
+        title=alt.Title(
+            f"Time per call at each {sweep.name} ({sweep.fixed})",
+            subtitle="every dot is 0.5% of one filesystem's calls; at right: each half row's "
+            "slowdown against string-concat; openat2 and openat2-walk coincide",
+            offset=12,
+        )
+    )
+
+
+def depth_dots(data: list[dict]) -> alt.VConcatChart:
+    return quantile_dots(depth_sweep(data))
+
+
+def working_set_dots(data: list[dict]) -> alt.VConcatChart:
+    return quantile_dots(working_set_sweep(data))
+
+
+# --- scaling -------------------------------------------------------------------
+
+# The statistics a scaling figure draws for each strategy, with the dashes of
+# the line that joins each one across levels. The figures leave out the
+# geometric mean, since it falls on P50 throughout.
+SCALING_STATS = {"p50": [1, 0], "p99": [4, 3], "max": [1, 3]}
+SCALING_WIDTH = 200
+SCALING_HEIGHT = 170
+
+
+def scaling(sweep: Sweep) -> alt.VConcatChart:
+    """Return a panel for each family showing how its time per call changes
+    across a sweep's levels: its P50, P99 and slowest call at each level, on
+    each target, with each statistic joined across levels. P50 is filled and
+    the others hollow. The two targets sit a few pixels apart within each
+    level. Every panel shares one log scale for time, so families compare
+    directly."""
+    points = [
+        {
+            "family": r["family"],
+            "target": r["target"],
+            "level": sweep.level(r),
+            "stat": stat,
+            "ns": r[stat],
+        }
+        for r in sweep.rows
+        for stat in SCALING_STATS
+    ]
+    scale, axis = _log_scale([p["ns"] for p in points])
+    x = alt.X(
+        "level:N",
+        sort=sweep.levels,
+        title=sweep.measure,
+        # Each level's band is a quarter of the space a level gets, so the two
+        # targets, which split the band between them, sit a few pixels apart.
+        scale=alt.Scale(paddingInner=0.75, paddingOuter=0.375),
+        axis=alt.Axis(labelAngle=0, labelExpr=LINE_BREAKS, labelColor=INK),
+    )
+    base = alt.Chart().encode(
+        x=x,
+        xOffset=alt.XOffset("target:N", sort=TARGETS),
+        y=alt.Y("ns:Q", scale=scale, axis=axis, title="time per call (ns)"),
+        color=_family_color(),
+    )
+    layers = []
+    for stat, dash in SCALING_STATS.items():
+        one = base.transform_filter(alt.datum.stat == stat)
+        filled = stat == "p50"
+        layers.append(
+            one.mark_line(strokeWidth=2 if filled else 1, strokeDash=dash).encode(detail="target:N")
+        )
+        layers.append(
+            one.mark_point(filled=filled, size=40, strokeWidth=1.5, opacity=1).encode(
+                shape=_target_shape(),
+                tooltip=[
+                    "family:N",
+                    "target:N",
+                    "level:N",
+                    "stat:N",
+                    alt.Tooltip("ns:Q", format=",.0f"),
+                ],
+            )
+        )
+    panels = (
+        alt.layer(*layers, data=alt.Data(values=points))
+        .properties(width=SCALING_WIDTH, height=SCALING_HEIGHT)
+        .facet(
+            facet=alt.Facet(
+                "family:N",
+                sort=list(FAMILIES),
+                title=None,
+                header=alt.Header(labelColor=INK, labelFontSize=11),
+            ),
+            columns=3,
+        )
+    )
+    key = key_row(
+        [
+            (_line_glyph(2, SCALING_STATS["p50"], _point_glyph(40)), "P50"),
+            (_line_glyph(1, SCALING_STATS["p99"], _point_glyph(40, filled=False)), "P99"),
+            (
+                _line_glyph(1, SCALING_STATS["max"], _point_glyph(40, filled=False)),
+                "slowest call (PMAX)",
+            ),
+            *_target_entries(40),
+        ],
+        columns=3,
+    )
+    return headed(f"Time per call against {sweep.name} ({sweep.fixed})", key, panels)
+
+
+def depth_scaling(data: list[dict]) -> alt.VConcatChart:
+    return scaling(depth_sweep(data))
+
+
+def working_set_scaling(data: list[dict]) -> alt.VConcatChart:
+    return scaling(working_set_sweep(data))
+
+
+# --- past PATH_MAX -------------------------------------------------------------
+
+PATH_MAX_WIDTH = 560
+# The height of each family's row.
+PATH_MAX_ROW = 44
+
+
 def past_path_max(data: list[dict]) -> alt.VConcatChart:
     """Return the times past PATH_MAX, one row per family: first those that
     open the file, then, on a pale red band, those that fail with
-    ENAMETOOLONG, whose times are times to fail."""
+    ENAMETOOLONG, whose times are times to fail. Within each group, families
+    come in the order every figure gives them. Both targets share a row,
+    the first above the second, each in its own shape, with a filled mark at
+    P50, a line to P99, and a hollow mark at the slowest call."""
     picked = [r for r in data if r["names"] is not None and r["semantics"] == "beneath"]
-    picked.sort(key=lambda r: (r["outcome"] != "opens the file", -r["p50"]))
-    scale, axis = _log_scale([r[k] for r in picked for k in ("p50", "p99", "max")])
-    lo, hi = _log_domain([r[k] for r in picked for k in ("p50", "p99", "max")])
+    order = list(FAMILIES)
+    picked.sort(key=lambda r: (r["outcome"] != "opens the file", order.index(r["family"])))
+    times = [r[k] for r in picked for k in ("p50", "p99", "max")]
+    scale, axis = _log_scale(times)
+    lo, hi = _log_domain(times)
+    families = _shown(picked)
     # No padding between rows, so the failing rows' backgrounds join into one
     # band.
     y = alt.Y(
         "family:N",
-        sort=list(dict.fromkeys(r["family"] for r in picked)),
+        sort=families,
         scale=alt.Scale(paddingInner=0),
         title=None,
+        axis=alt.Axis(labelColor=INK),
     )
     x = alt.X("p50:Q", scale=scale, axis=axis, title="time per call (ns)")
     base = alt.Chart().encode(y=y)
-    fails = alt.datum.outcome == "fails"
     band = (
-        base.transform_filter(fails)
+        base.transform_filter(alt.datum.outcome == "fails")
         .mark_rect(color=FAIL_BACKGROUND)
         .encode(x=alt.datum(lo), x2=alt.datum(hi))
     )
-    # The band's label goes in its bottom-right corner, on the bottom row, the
-    # fastest failing family, whose marks end well short of the right edge. So
-    # the color isn't the only thing that says these calls fail.
-    fastest_failure = min((r for r in picked if r["outcome"] == "fails"), key=lambda r: r["p50"])
+    # The band's label goes in its bottom-right corner, on the bottom row, so
+    # the color isn't the only thing that says these calls fail. The label
+    # assumes that row's marks end well short of the right edge, as those of
+    # openat2, which fails fastest, do.
+    bottom_row = families[-1]
     label = (
-        base.transform_filter(alt.datum.family == fastest_failure["family"])
+        base.transform_filter(alt.datum.family == bottom_row)
         .transform_aggregate(rows="count()", groupby=["family"])
-        .mark_text(align="right", baseline="bottom", dx=-4, dy=9, fontSize=10, fontWeight="bold")
+        .mark_text(
+            align="right",
+            baseline="bottom",
+            dx=-4,
+            dy=PATH_MAX_ROW / 2 - 2,
+            fontSize=10,
+            fontWeight="bold",
+        )
         .encode(x=alt.datum(hi), text=alt.value("ENAMETOOLONG"), color=alt.value(ERROR_INK))
     )
-    colored = base.encode(color=_family_color())
-    whisker = colored.mark_rule(strokeWidth=1).encode(x=x, x2="p99:Q")
-    p50 = colored.mark_point(filled=True, size=60, opacity=1).encode(
-        x=x, tooltip=["strategy:N", "target:N", "outcome:N", "p50:Q", "p99:Q", "max:Q"]
+    # The targets sit a little above and below the middle of each row.
+    marks = base.encode(
+        yOffset=alt.YOffset("target:N", sort=TARGETS, scale=alt.Scale(paddingOuter=1)),
+        color=_family_color(),
     )
-    slowest = colored.mark_point(shape="triangle-right", filled=False, size=50).encode(
-        x=alt.X("max:Q", scale=scale)
+    whisker = marks.mark_rule(strokeWidth=1).encode(x=x, x2="p99:Q")
+    p50 = marks.mark_point(filled=True, size=60, opacity=1).encode(
+        x=x,
+        shape=_target_shape(),
+        tooltip=["strategy:N", "target:N", "outcome:N", "p50:Q", "p99:Q", "max:Q"],
     )
-    panels = alt.layer(band, label, whisker, p50, slowest, data=values(picked)).facet(
-        column=alt.Column("target:N", sort=TARGETS, title=None)
+    slowest = marks.mark_point(filled=False, size=50, strokeWidth=1.5, opacity=1).encode(
+        x=alt.X("max:Q", scale=scale), shape=_target_shape()
     )
-    return headed("Past PATH_MAX (paths of 5,024 bytes)", key(), panels)
+    chart = alt.layer(band, label, whisker, p50, slowest, data=values(picked)).properties(
+        width=PATH_MAX_WIDTH, height=PATH_MAX_ROW * len(families)
+    )
+    key = key_row(
+        [
+            (_point_glyph(60), "P50"),
+            (_line_glyph(1), "P50 to P99"),
+            (_point_glyph(50, filled=False), "slowest call (PMAX)"),
+            *_target_entries(60),
+        ],
+        columns=3,
+    )
+    return headed("Past PATH_MAX (paths of 5,024 bytes)", key, chart)
 
 
-def side_by_side(
-    panels: list[tuple[str, alt.LayerChart | alt.FacetChart]], title: alt.Title | str
-) -> alt.HConcatChart:
-    """Return panels side by side, each headed by its name like a facet's
-    header. Unlike facets, each panel owns its legend, so a legend can sit
-    inside one panel, where a faceted chart would put it outside them all."""
-    headed_panels = [
-        chart.properties(
-            title=alt.Title(name, fontSize=11, fontWeight="normal", anchor="middle", color=INK)
-        )
-        for name, chart in panels
-    ]
-    return alt.hconcat(*headed_panels).resolve_legend(color="independent").properties(title=title)
+# --- in-root -------------------------------------------------------------------
+
+IN_ROOT_SIZE = 420
 
 
-def in_root(data: list[dict]) -> alt.HConcatChart:
+def in_root(data: list[dict]) -> alt.LayerChart | alt.FacetChart:
     """Return a quantile-quantile plot of each -in-root strategy against its
-    -beneath twin, in every cell: for each percentile from the 1st to the
-    99th, the -beneath strategy's time at that percentile against the -in-root
-    strategy's. Two strategies' buckets can't be paired call by call, but
-    their quantiles can. Points on the diagonal mean the two distributions
-    match, tails included, not just their medians."""
+    -beneath twin, in every cell and on every target: for each percentile
+    from the 1st to the 99th, the -beneath strategy's time at that percentile
+    against the -in-root strategy's. Two strategies' buckets can't be paired
+    call by call, but their quantiles can. Points on the diagonal mean the two
+    distributions match, tails included, not just their medians."""
     by_key = {(r["target"], r["cell"], r["family"], r["semantics"]): r for r in data}
     points = []
     for (t, c, f, s), r in by_key.items():
@@ -766,49 +930,53 @@ def in_root(data: list[dict]) -> alt.HConcatChart:
                 }
             )
     scale, axis = _log_scale([p[k] for p in points for k in ("beneath", "in_root")])
-
-    def panel(target: str, with_legend: bool) -> alt.LayerChart | alt.FacetChart:
-        base = alt.Chart(alt.Data(values=[p for p in points if p["target"] == target]))
-        legend = _boxed_legend(_shown(points))
-        dots = base.mark_circle(size=16, opacity=0.35).encode(
-            x=alt.X("beneath:Q", scale=scale, axis=axis, title="-beneath time per call (ns)"),
-            # Only the first panel's axis is titled; the second shares it.
-            y=alt.Y(
-                "in_root:Q",
-                scale=scale,
-                axis=axis,
-                title="-in-root time per call (ns)" if with_legend else None,
-            ),
-            color=_family_color(legend if with_legend else None),
-            tooltip=["family:N", "target:N", "cell:N", "percentile:Q", "beneath:Q", "in_root:Q"],
-        )
-        # The diagonal, drawn through each point's x at y = x.
-        diagonal = base.mark_line(color=SECONDARY_INK, strokeWidth=1).encode(
-            x=alt.X("beneath:Q", scale=scale), y=alt.Y("beneath:Q", scale=scale)
-        )
-        return alt.layer(diagonal, dots)
-
-    # The legend goes in the first panel's top-left corner, which is empty
-    # because the points lie along the diagonal.
-    targets = [t for t in TARGETS if any(p["target"] == t for p in points)]
-    return side_by_side(
-        [(t, panel(t, i == 0)) for i, t in enumerate(targets)],
-        alt.Title(
-            "Each -in-root strategy against its -beneath twin, quantile by quantile",
-            subtitle="one dot per percentile, 1st to 99th, in every cell",
+    base = alt.Chart(alt.Data(values=points))
+    # Both legends go in the top-left corner, which is empty because the
+    # points lie along the diagonal.
+    corner = {"orient": "top-left", "offset": 12}
+    dots = base.mark_point(filled=True, size=16, opacity=0.35).encode(
+        x=alt.X("beneath:Q", scale=scale, axis=axis, title="-beneath time per call (ns)"),
+        y=alt.Y("in_root:Q", scale=scale, axis=axis, title="-in-root time per call (ns)"),
+        color=_family_color(_boxed_legend(values=_shown(points), **corner)),
+        shape=_target_shape(
+            _boxed_legend(symbolFillColor=SECONDARY_INK, symbolStrokeColor=SECONDARY_INK, **corner)
+        ),
+        tooltip=["family:N", "target:N", "cell:N", "percentile:Q", "beneath:Q", "in_root:Q"],
+    )
+    # The diagonal, drawn through each point's x at y = x.
+    diagonal = base.mark_line(color=SECONDARY_INK, strokeWidth=1).encode(
+        x=alt.X("beneath:Q", scale=scale), y=alt.Y("beneath:Q", scale=scale)
+    )
+    return alt.layer(diagonal, dots).properties(
+        width=IN_ROOT_SIZE,
+        height=IN_ROOT_SIZE,
+        title=alt.Title(
+            "-in-root and -beneath strategies behave the same, quantile by quantile",
+            subtitle="one dot per percentile, 1st to 99th, in every cell, on both filesystems",
         ),
     )
 
 
+# --- CDF -----------------------------------------------------------------------
+
 # The cell the CDF shows: the baseline, depth 16 at half the L3.
 BASELINE = {"depth": 16, "working_set": "half-L3", "names": None}
+CDF_WIDTH = 620
+CDF_HEIGHT = 400
+# Where the CDF's keys go: CDF_KEY_X and CDF_KEY_Y pixels from the plot's left
+# and top edges, with CDF_KEY_ROW pixels for each family in the first.
+CDF_KEY_X = 6
+CDF_KEY_Y = 16
+CDF_KEY_ROW = 13
 
 
-def cdf(data: list[dict]) -> alt.HConcatChart:
+def cdf(data: list[dict]) -> alt.LayerChart | alt.FacetChart:
     """Return, for each family in the baseline cell, the share of calls that
-    took each time or less. Each bucket's top edge gets the share of calls up
-    to and including that bucket, joined by straight lines: the calls in a
-    bucket are taken to be spread evenly across it, as the quantiles do."""
+    took each time or less, on both targets in one plot: a solid line for the
+    first target and a dashed one for the second. Each bucket's top edge gets
+    the share of calls up to and including that bucket, joined by straight
+    lines: the calls in a bucket are taken to be spread evenly across it, as
+    the quantiles do."""
     picked = [
         r for r in data
         if all(r[k] == v for k, v in BASELINE.items()) and r["semantics"] == "beneath"
@@ -824,56 +992,69 @@ def cdf(data: list[dict]) -> alt.HConcatChart:
             points.append({**common, "ns": lower + bucket_width(lower), "share": seen / total})
     scale, axis = _log_scale([p["ns"] for p in points])
     right_edge = _log_domain([p["ns"] for p in points])[1]
-    targets = [t for t in TARGETS if any(p["target"] == t for p in points)]
-
-    def panel(target: str, with_legend: bool) -> alt.LayerChart | alt.FacetChart:
-        base = alt.Chart().encode(
-            x=alt.X("ns:Q", scale=scale, axis=axis, title="time per call (ns)")
-        )
-        # Close to the axis, to leave the curves as much room as it can.
-        legend = _boxed_legend(_shown(picked), offset=4)
-        lines = base.mark_line(strokeWidth=2).encode(
+    families = _shown(picked)
+    # The keys go in the top-left corner, which is empty: above about 80%,
+    # every curve is already well to the right. They sit below the 100% line,
+    # the families' colors first and the targets' dashes under them.
+    families_key = _boxed_legend(
+        orient="none", legendX=CDF_KEY_X, legendY=CDF_KEY_Y, values=families
+    )
+    targets_key = _boxed_legend(
+        orient="none",
+        legendX=CDF_KEY_X,
+        legendY=CDF_KEY_Y + CDF_KEY_ROW * len(families) + 16,
+        symbolStrokeColor=SECONDARY_INK,
+    )
+    lines = (
+        alt.Chart()
+        .mark_line(strokeWidth=2)
+        .encode(
+            x=alt.X("ns:Q", scale=scale, axis=axis, title="time per call (ns)"),
             y=alt.Y(
                 "share:Q",
                 scale=alt.Scale(domain=[0, 1]),
                 axis=alt.Axis(format="%", values=[0, 0.25, 0.5, 0.75, 1]),
-                # Only the first panel's axis is titled; the second shares it.
-                title="calls taking this long or less" if target == targets[0] else None,
+                title="calls taking this long or less",
             ),
-            color=_family_color(legend if with_legend else None),
+            color=_family_color(families_key),
+            strokeDash=alt.StrokeDash(
+                "target:N",
+                scale=alt.Scale(domain=TARGETS, range=[[1, 0], [5, 3]]),
+                legend=targets_key,
+            ),
             detail="strategy:N",
             tooltip=["strategy:N", "target:N", "ns:Q", alt.Tooltip("share:Q", format=".1%")],
         )
-        # Faint rules at the median and P99 tie the curves to the other
-        # figures. Each rule is labeled at its right end, rather than on the
-        # axis, where a label at 99% would sit on top of the one at 100%. The
-        # panel's data would draw a rule and a label for every one of its rows,
-        # so each is drawn from those rows counted into one.
-        rules = []
-        once = alt.Chart().transform_aggregate(rows="count()")
-        for share, name in ((0.5, "P50"), (0.99, "P99")):
-            rules.append(once.mark_rule(color="#c2c2c2", strokeWidth=1).encode(y=alt.datum(share)))
-            rules.append(
-                once.mark_text(align="right", baseline="bottom", dx=-2, dy=-2, fontSize=10).encode(
-                    x=alt.datum(right_edge),
-                    y=alt.datum(share),
-                    text=alt.datum(name),
-                    color=alt.value(SECONDARY_INK),
-                )
+    )
+    # Faint rules at the median and P99 tie the curves to the other figures.
+    # Each rule is labeled at its right end, rather than on the axis, where a
+    # label at 99% would sit on top of the one at 100%. The chart's data would
+    # draw a rule and a label for every one of its rows, so each is drawn from
+    # those rows counted into one.
+    rules = []
+    once = alt.Chart().transform_aggregate(rows="count()")
+    for share, name in ((0.5, "P50"), (0.99, "P99")):
+        rules.append(once.mark_rule(color=RULE_INK, strokeWidth=1).encode(y=alt.datum(share)))
+        rules.append(
+            once.mark_text(align="right", baseline="bottom", dx=-2, dy=-2, fontSize=10).encode(
+                x=alt.datum(right_edge),
+                y=alt.datum(share),
+                text=alt.datum(name),
+                color=alt.value(SECONDARY_INK),
             )
-        mine = [p for p in points if p["target"] == target]
-        return alt.layer(*rules, lines, data=alt.Data(values=mine))
-
-    # The legend goes in the first panel's top-left corner, which is empty:
-    # above about 80%, every curve is already well to the right.
-    return side_by_side(
-        [(t, panel(t, i == 0)) for i, t in enumerate(targets)],
-        alt.Title(
+        )
+    return alt.layer(*rules, lines, data=alt.Data(values=points)).properties(
+        width=CDF_WIDTH,
+        height=CDF_HEIGHT,
+        title=alt.Title(
             "Share of calls taking each time or less (depth 16, working set half the L3)",
             subtitle="openat2 and openat2-walk coincide",
+            anchor="start",
         ),
     )
 
+
+# --- output --------------------------------------------------------------------
 
 # The figures in the order the preview shows them: the headline results
 # first, then the sweeps, then the supplementary in-root check.
@@ -881,7 +1062,9 @@ FIGURES = {
     "slowdowns": slowdowns,
     "cdf": cdf,
     "depth-dots": depth_dots,
-    "working-set": working_set,
+    "depth-scaling": depth_scaling,
+    "working-set": working_set_dots,
+    "working-set-scaling": working_set_scaling,
     "past-path-max": past_path_max,
     "in-root": in_root,
 }
@@ -913,7 +1096,7 @@ def preview_page(session: str, names: list[str]) -> str:
   h1 {{ font-size: 1.1rem; }}
   h2 {{ font-size: 1rem; margin: 2rem 0 0.5rem; }}
   a {{ color: inherit; }}
-  img {{ max-width: 100%; height: auto; border: 1px solid #e7e7e7; }}
+  img {{ max-width: 100%; height: auto; border: 1px solid {GRID}; }}
 </style>
 <h1>Figures from {html.escape(session)}</h1>
 <nav>{contents}</nav>
@@ -943,7 +1126,7 @@ def main(argv: list[str] | None = None) -> None:
             .configure_view(stroke=None)
             .configure_axis(
                 gridColor=GRID,
-                domainColor="#c2c2c2",
+                domainColor=RULE_INK,
                 labelColor=SECONDARY_INK,
                 titleColor=SECONDARY_INK,
             )
