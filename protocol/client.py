@@ -82,9 +82,24 @@ def load_drivers(path: Path = REGISTRY) -> list[Driver]:
     return drivers
 
 
+class BuildError(RuntimeError):
+    pass
+
+
+def run_build(command: list[str] | tuple[str, ...]) -> None:
+    """Run a build command from the repository root, quietly. If it fails,
+    raise BuildError with everything it printed, so the compiler's messages
+    aren't lost."""
+    r = subprocess.run(
+        command, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    )
+    if r.returncode != 0:
+        raise BuildError(f"{' '.join(command)} failed (exit status {r.returncode}):\n{r.stdout}")
+
+
 def build(driver: Driver) -> None:
     if driver.build:
-        subprocess.run(driver.build, cwd=REPO, check=True, capture_output=True)
+        run_build(driver.build)
 
 
 def absolute(command: tuple[str, ...]) -> list[str]:
@@ -103,6 +118,7 @@ class StrategyInfo:
     name: str
     semantics: Semantics
     unavailable: str | None = None  # why this host cannot run it
+    how: str | None = None  # how it runs on this host, if that depends on the host
 
 
 @dataclass(frozen=True)
@@ -126,6 +142,7 @@ class Run:
     failure: str | None = None  # e.g. "timeout", "exit status 2", "bad output: ..."
     outcomes: tuple[Outcome, ...] = ()
     time_ns: int | None = None
+    warmup_passes: int | None = None  # from time: the warm-up passes the driver made
     stderr: str = field(default="", compare=False)
 
 
@@ -151,9 +168,10 @@ _OK_ID = re.compile(rf"OUTCOME {_NUM} ok {_NUM} {_NUM}")
 _OK = re.compile(rf"OUTCOME {_NUM} ok")
 _ERROR = re.compile(rf"OUTCOME {_NUM} error (\S+)")
 _TIME = re.compile(rf"TIME {_NUM}")
+_WARMUP = re.compile(rf"WARMUP {_NUM}")
 _HIST = re.compile(rf"HIST {_NUM} {_NUM} {_NUM}")
 _SEMANTICS = "|".join(SEMANTICS)
-_STRATEGY = re.compile(rf"STRATEGY ([a-z0-9-]+) ({_SEMANTICS})")
+_STRATEGY = re.compile(rf"STRATEGY ([a-z0-9-]+) ({_SEMANTICS})(?: (.+))?")
 _UNAVAILABLE = re.compile(rf"UNAVAILABLE ([a-z0-9-]+) ({_SEMANTICS}) (.+)")
 
 
@@ -161,7 +179,7 @@ def parse_run(stdout: str, mode: str) -> Run:
     """Parse the output of once, race or time. Raise ProtocolError if the
     output breaks the protocol."""
     outcomes: list[Outcome] = []
-    time_ns, hist = None, []  # hist: (outcome index, bucket lower bound, count)
+    time_ns, warmup_passes, hist = None, None, []  # hist: (outcome, bucket lower bound, count)
     for line in stdout.splitlines():
         if m := _OK_ID.fullmatch(line):
             outcomes.append(Outcome(True, int(m[1]), dev=int(m[2]), ino=int(m[3])))
@@ -171,6 +189,8 @@ def parse_run(stdout: str, mode: str) -> Run:
             outcomes.append(Outcome(False, int(m[1]), label=normalize_label(m[2])))
         elif (m := _TIME.fullmatch(line)) and time_ns is None:
             time_ns = int(m[1])
+        elif (m := _WARMUP.fullmatch(line)) and warmup_passes is None:
+            warmup_passes = int(m[1])
         elif m := _HIST.fullmatch(line):
             hist.append((int(m[1]), int(m[2]), int(m[3])))
         else:
@@ -188,6 +208,8 @@ def parse_run(stdout: str, mode: str) -> Run:
         raise ProtocolError("once makes exactly one call")
     if (time_ns is None) != (mode == "race"):
         raise ProtocolError(f"{mode}: TIME is {'not ' if mode == 'race' else ''}expected")
+    if (warmup_passes is None) == (mode == "time"):
+        raise ProtocolError(f"{mode}: WARMUP is {'' if mode == 'time' else 'not '}expected")
     if bool(hist) != (mode == "time"):
         raise ProtocolError(f"{mode}: HIST lines are {'' if mode == 'time' else 'not '}expected")
     if mode == "time":
@@ -201,7 +223,7 @@ def parse_run(stdout: str, mode: str) -> Run:
         ]
         if any(sum(c for _, c in o.hist) != o.count for o in outcomes):
             raise ProtocolError("an outcome's HIST counts do not add up to its count")
-    return Run(outcomes=tuple(outcomes), time_ns=time_ns)
+    return Run(outcomes=tuple(outcomes), time_ns=time_ns, warmup_passes=warmup_passes)
 
 
 def parse_list(stdout: str) -> list[StrategyInfo]:
@@ -210,7 +232,7 @@ def parse_list(stdout: str) -> list[StrategyInfo]:
     out = []
     for line in stdout.splitlines():
         if m := _STRATEGY.fullmatch(line):
-            out.append(StrategyInfo(m[1], cast(Semantics, m[2])))
+            out.append(StrategyInfo(m[1], cast(Semantics, m[2]), how=m[3]))
         elif m := _UNAVAILABLE.fullmatch(line):
             out.append(StrategyInfo(m[1], cast(Semantics, m[2]), m[3]))
         else:
@@ -262,7 +284,7 @@ def invoke(
         run = parse_run(_text(r.stdout), mode)
     except ProtocolError as e:
         return Run(failure=f"bad output: {e}", stderr=stderr)
-    return Run(outcomes=run.outcomes, time_ns=run.time_ns, stderr=stderr)
+    return replace(run, stderr=stderr)
 
 
 def once(
@@ -295,7 +317,7 @@ def race(
 
 def time(
     command: tuple[str, ...],
-    warmup_passes: int,
+    warmup: timedelta,
     passes: int,
     seed: int,
     strategy: str,
@@ -308,8 +330,17 @@ def time(
 ) -> Run:
     """Run the time mode. A run must make exactly one measured call for each
     request in each pass, so a run whose outcomes add up to anything else is
-    a driver failure."""
-    args = [str(warmup_passes), str(passes), str(seed), strategy, op, root, str(requests)]
+    a driver failure. The driver warms up for at least warmup, in whole
+    passes."""
+    args = [
+        f"{warmup.total_seconds():g}",
+        str(passes),
+        str(seed),
+        strategy,
+        op,
+        root,
+        str(requests),
+    ]
     run = invoke(command, "time", args, cwd=cwd, timeout=timeout)
     if run.failure:
         return run

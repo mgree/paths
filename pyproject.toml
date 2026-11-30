@@ -25,7 +25,7 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["treegen/tests", "protocol/tests", "runner/tests", "tools/tests"]
+testpaths = ["treegen/tests", "protocol/tests", "runner/tests", "tools/tests", "harness/tests"]
 pythonpath = ["."]
 markers = ["slow: takes much longer than the rest on this host"]
 

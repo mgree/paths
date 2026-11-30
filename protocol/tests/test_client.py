@@ -17,8 +17,11 @@ from treegen.build import Sandbox
         ("OUTCOME 1 ok 29 1234\nTIME 5\n", "once"),
         ("OUTCOME 1 error ENOENT\nTIME 5\n", "once"),
         ("OUTCOME 3 ok 29 1\nOUTCOME 2 error escape\n", "race"),
-        ("OUTCOME 4 ok\nTIME 400\nHIST 0 96 3\nHIST 0 104 1\n", "time"),
-        ("OUTCOME 1 error ENOENT\nOUTCOME 2 ok\nTIME 400\nHIST 0 96 1\nHIST 1 96 2\n", "time"),
+        ("OUTCOME 4 ok\nTIME 400\nWARMUP 2\nHIST 0 96 3\nHIST 0 104 1\n", "time"),
+        (
+            "OUTCOME 1 error ENOENT\nOUTCOME 2 ok\nTIME 400\nWARMUP 2\nHIST 0 96 1\nHIST 1 96 2\n",
+            "time",
+        ),
     ],
 )
 def test_parses_what_the_protocol_allows(stdout, mode):
@@ -35,17 +38,19 @@ def test_parses_what_the_protocol_allows(stdout, mode):
         ("OUTCOME 1 ok\nTIME 5\n", "once", "need dev ino"),
         ("OUTCOME 1 ok 29 1\nTIME 5\nHIST 0 1 1\n", "once", "HIST lines are not"),
         ("OUTCOME 1 ok 29 1\nTIME 5\n", "race", "TIME is not"),
-        ("OUTCOME 4 ok 29 1\nTIME 400\nHIST 0 96 4\n", "time", "take no dev ino"),
-        ("OUTCOME 4 ok\nTIME 400\nHIST 0 96 3\n", "time", "do not add up"),
+        ("OUTCOME 4 ok\nTIME 400\nHIST 0 96 4\n", "time", "WARMUP is expected"),
+        ("OUTCOME 1 ok 29 1\nTIME 5\nWARMUP 0\n", "once", "WARMUP is not expected"),
+        ("OUTCOME 4 ok 29 1\nTIME 400\nWARMUP 2\nHIST 0 96 4\n", "time", "take no dev ino"),
+        ("OUTCOME 4 ok\nTIME 400\nWARMUP 2\nHIST 0 96 3\n", "time", "do not add up"),
         # The total is right, but the calls are counted against the wrong outcome.
         (
-            "OUTCOME 1 error ENOENT\nOUTCOME 2 ok\nTIME 4\nHIST 0 96 2\nHIST 1 96 1\n",
+            "OUTCOME 1 error ENOENT\nOUTCOME 2 ok\nTIME 4\nWARMUP 2\nHIST 0 96 2\nHIST 1 96 1\n",
             "time",
             "do not add up",
         ),
-        ("OUTCOME 2 ok\nTIME 4\nHIST 0 96 1\nHIST 1 96 1\n", "time", "isn't there"),
-        ("OUTCOME 2 ok\nTIME 4\nHIST 0 104 1\nHIST 0 96 1\n", "time", "out of order"),
-        ("OUTCOME 4 ok\nTIME 400\nHIST 96 4\n", "time", "unexpected line"),
+        ("OUTCOME 2 ok\nTIME 4\nWARMUP 2\nHIST 0 96 1\nHIST 1 96 1\n", "time", "isn't there"),
+        ("OUTCOME 2 ok\nTIME 4\nWARMUP 2\nHIST 0 104 1\nHIST 0 96 1\n", "time", "out of order"),
+        ("OUTCOME 4 ok\nTIME 400\nWARMUP 2\nHIST 96 4\n", "time", "unexpected line"),
         ("OUTCOME 1 ok 29 1\nTIME 5\nhello\n", "once", "unexpected line"),
         ("OUTCOME 01 ok 29 1\nTIME 5\n", "once", "unexpected line"),
         ("OUTCOME 1 error has space\nTIME 5\n", "once", "unexpected line"),
@@ -57,12 +62,15 @@ def test_rejects_anything_else(stdout, mode, msg):
         client.parse_run(stdout, mode)
 
 
-def test_list_parses_both_kinds_of_line():
+def test_list_parses_every_kind_of_line():
     out = client.parse_list(
-        "STRATEGY walk-beneath beneath\nUNAVAILABLE openat2-in-root in_root no openat2 here\n"
+        "STRATEGY walk-beneath beneath\n"
+        "STRATEGY openat2-beneath beneath openat2 with OPENAT2_REGULAR\n"
+        "UNAVAILABLE openat2-in-root in_root no openat2 here\n"
     )
     assert out == [
         client.StrategyInfo("walk-beneath", "beneath"),
+        client.StrategyInfo("openat2-beneath", "beneath", how="openat2 with OPENAT2_REGULAR"),
         client.StrategyInfo("openat2-in-root", "in_root", "no openat2 here"),
     ]
 
@@ -123,3 +131,9 @@ def test_a_hang_is_a_timeout(tmp_path):
             timeout=timedelta(seconds=0.5),
         )
     assert run.failure == "timeout"
+
+
+def test_failed_build_reports_what_it_printed():
+    # Compiler errors go to standard error; they must reach the exception.
+    with pytest.raises(client.BuildError, match="x.c:1: error"):
+        client.run_build(["sh", "-c", "echo 'x.c:1: error: expected ;' >&2; exit 2"])

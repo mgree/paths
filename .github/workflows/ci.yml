@@ -12,18 +12,25 @@ jobs:
       matrix:
         python-version: ["3.12", "3.14"]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v6
+      # The pip cache keeps downloaded packages between runs; pyproject.toml
+      # lists the dev tools, so a change to it starts a new cache.
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
       # Valgrind is for the tests (which check it catches a leaked descriptor)
-      # and the last step. The runner image already has gcc and clang.
+      # and the last step, and strace for the system-call counts. The runner
+      # image already has gcc and clang. Its package lists can be old enough
+      # that a package has since left the mirror, so the install updates them
+      # and tries again only when it fails.
       - name: Install system packages
         run: |
-          sudo apt-get update
-          sudo apt-get install -y valgrind
+          sudo apt-get install -y valgrind strace ||
+            { sudo apt-get update && sudo apt-get install -y valgrind strace; }
 
       # Ubuntu's AppArmor default lets unprivileged processes create user
       # namespaces but not mount in them; the mount fixtures need both. The
@@ -71,10 +78,15 @@ jobs:
       - name: Tests
         run: .venv/bin/pytest -v
 
+      # Counting needs no quiet machine, unlike timing, so CI runs the counts
+      # on a short sweep; the run exits 1 if any count fails.
+      - name: System-call counts
+        run: .venv/bin/python -m harness.syscalls --sweeps harness/quick-sweeps.toml
+
       # Both exit 1 on a driver failure (a crash, a sanitizer or valgrind
       # report), which is a bug in our code; failed verdicts are findings.
       - name: Correctness suite, under every root shape
-        run: .venv/bin/python -m runner.check --no-build --root-shape all
+        run: .venv/bin/python -m runner.check --root-shape all
 
       - name: Correctness suite under valgrind (descriptor and memory leaks)
-        run: .venv/bin/python -m runner.check --no-build --valgrind
+        run: .venv/bin/python -m runner.check --valgrind

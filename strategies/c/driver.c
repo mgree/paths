@@ -4,9 +4,9 @@
 // specifies.
 //
 //   driver list
-//   driver once                                 <strategy> <op> <root> <path>
-//   driver race                       <seconds> <strategy> <op> <root> <path>
-//   driver time <warmup-passes> <passes> <seed> <strategy> <op> <root> <requests>
+//   driver once                                  <strategy> <op> <root> <path>
+//   driver race                        <seconds> <strategy> <op> <root> <path>
+//   driver time <warmup-seconds> <passes> <seed> <strategy> <op> <root> <requests>
 //
 // Exit status: 0 when the command ran (a strategy's errors are outcomes);
 // 2 for bad arguments; 3 for a strategy this host cannot run; 1 for anything
@@ -36,9 +36,9 @@ static _Noreturn void usage(const char *why) {
     fprintf(stderr,
             "%s: %s\n"
             "usage: %s list\n"
-            "       %s once                                 <strategy> <op> <root> <path>\n"
-            "       %s race                       <seconds> <strategy> <op> <root> <path>\n"
-            "       %s time <warmup-passes> <passes> <seed> <strategy> <op> <root> <requests>\n",
+            "       %s once                                  <strategy> <op> <root> <path>\n"
+            "       %s race                        <seconds> <strategy> <op> <root> <path>\n"
+            "       %s time <warmup-seconds> <passes> <seed> <strategy> <op> <root> <requests>\n",
             NAME, why, NAME, NAME, NAME, NAME);
     exit(2);
 }
@@ -354,17 +354,32 @@ static void shuffle(const char **v, size_t n, uint64_t *state) {
     }
 }
 
-static void run_time(const struct call *c, struct requests *r, uint64_t warmup_passes,
-                     uint64_t passes, uint64_t seed) {
+// Make whole warm-up passes until warmup seconds have passed, then the
+// measured passes. The warm-up shuffles a copy of the requests with a
+// generator of its own, started from the seed's complement, so the measured
+// passes make the same calls in the same order however many warm-up passes
+// there were.
+static void run_time(const struct call *c, struct requests *r, double warmup, uint64_t passes,
+                     uint64_t seed) {
     struct call k = *c;
-    uint64_t state = seed;
-    for (uint64_t pass = 0; pass < warmup_passes; pass++) {
-        shuffle(r->v, r->n, &state);
+    const char **order = malloc(r->n * sizeof *order);
+    if (order == NULL) {
+        die("malloc");
+    }
+    memcpy(order, r->v, r->n * sizeof *order);
+    uint64_t warmup_state = ~seed;
+    uint64_t warmup_passes = 0;
+    uint64_t warmup_end = now_ns() + (uint64_t)(warmup * 1e9);
+    while (now_ns() < warmup_end) {
+        shuffle(order, r->n, &warmup_state);
         for (size_t i = 0; i < r->n; i++) {
-            k.path = r->v[i];
+            k.path = order[i];
             one_call(&k, NULL);
         }
+        warmup_passes++;
     }
+    free(order);
+    uint64_t state = seed;
     struct outcomes os = {0};
     uint64_t total = 0;
     for (uint64_t pass = 0; pass < passes; pass++) {
@@ -380,6 +395,7 @@ static void run_time(const struct call *c, struct requests *r, uint64_t warmup_p
     }
     print_outcomes(&os, false);
     printf("TIME %" PRIu64 "\n", total);
+    printf("WARMUP %" PRIu64 "\n", warmup_passes);
     for (size_t o = 0; o < os.n; o++) {
         for (size_t i = 0; i < BUCKETS; i++) {
             if (os.v[o].hist[i] != 0) {
@@ -394,8 +410,11 @@ static void list_strategies(void) {
     static const char *const semantics[] = {[BENEATH] = "beneath", [IN_ROOT] = "in_root"};
     for (const struct strategy *const *s = strategies; *s != NULL; s++) {
         const char *why = (*s)->unavailable ? (*s)->unavailable() : NULL;
-        if (why == NULL) {
+        const char *how = (*s)->how ? (*s)->how() : NULL;
+        if (why == NULL && how == NULL) {
             printf("STRATEGY %s %s\n", (*s)->name, semantics[(*s)->semantics]);
+        } else if (why == NULL) {
+            printf("STRATEGY %s %s %s\n", (*s)->name, semantics[(*s)->semantics], how);
         } else {
             printf("UNAVAILABLE %s %s %s\n", (*s)->name, semantics[(*s)->semantics], why);
         }
@@ -447,8 +466,8 @@ int main(int argc, char **argv) {
     const char *name = argv[before], *op = argv[before + 1], *root = argv[before + 2];
     const char *last = argv[before + 3]; // <path>, or the file of <requests>
     struct call c = {.flags = parse_op(op)};
-    double seconds = 0;
-    uint64_t warmup_passes = 0, passes = 0, seed = 0;
+    double seconds = 0; // race's length, or time's warm-up
+    uint64_t passes = 0, seed = 0;
     switch (mode) {
     case ONCE:
         c.path = last;
@@ -458,7 +477,7 @@ int main(int argc, char **argv) {
         seconds = parse_seconds(argv[2]);
         break;
     case TIME:
-        warmup_passes = parse_count(argv[2], "warm-up passes must be a decimal integer");
+        seconds = parse_seconds(argv[2]);
         passes = parse_count(argv[3], "passes must be a decimal integer");
         seed = parse_count(argv[4], "the seed must be a decimal integer below 2^64");
         if (passes == 0) {
@@ -498,7 +517,7 @@ int main(int argc, char **argv) {
         break;
     case TIME: {
         struct requests r = read_requests(last);
-        run_time(&c, &r, warmup_passes, passes, seed);
+        run_time(&c, &r, seconds, passes, seed);
         release_requests(&r);
         break;
     }

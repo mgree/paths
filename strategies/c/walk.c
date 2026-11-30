@@ -5,9 +5,11 @@
 // looked up by a path string longer than one component, so there is no window
 // between a check and a use, and no PATH_MAX limit.
 //
-//   - Directories are opened with O_PATH | O_NOFOLLOW: no read permission is
-//     needed, and nothing is ever opened for I/O on the way (a FIFO used as a
-//     directory gives ENOTDIR instead of blocking).
+//   - Directories are opened with O_PATH | O_DIRECTORY | O_NOFOLLOW: no read
+//     permission is needed, and nothing is ever opened for I/O on the way (a
+//     FIFO used as a directory gives ENOTDIR instead of blocking). The kernel
+//     gives ENOTDIR for a symlink too, so only then does the walk open the
+//     component again, without O_DIRECTORY, to tell which it is.
 //   - `..` pops our own stack of descriptors; it never asks the kernel, so a
 //     directory renamed during the walk cannot carry it out of the root.
 //   - Symlinks are read and their text resolved in place, at most MAX_HOPS of
@@ -159,7 +161,22 @@ int walk_open(void *state, const char *path, int flags, const char **label) {
 
         int linkfd = -1; // a middle component that is a symlink
         if (!last) {
-            int dfd = openat(top(&s), name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+            int dfd = openat(top(&s), name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (dfd >= 0) {
+                if (!push(&s, dfd)) {
+                    close(dfd);
+                    e = ENOMEM;
+                    goto out;
+                }
+                continue;
+            }
+            if (errno != ENOTDIR) {
+                e = errno;
+                goto out;
+            }
+            // The component is a symlink or something else that isn't a
+            // directory. Open it as it is, and look at what it is.
+            dfd = openat(top(&s), name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
             if (dfd < 0) {
                 e = errno;
                 goto out;
@@ -170,6 +187,7 @@ int walk_open(void *state, const char *path, int flags, const char **label) {
                 close(dfd);
                 goto out;
             }
+            // It may have become a directory since the first open.
             if (S_ISDIR(sb.st_mode)) {
                 if (!push(&s, dfd)) {
                     close(dfd);
@@ -199,10 +217,11 @@ int walk_open(void *state, const char *path, int flags, const char **label) {
             e = errno;
             close(linkfd);
         } else {
+            // Last component!
             for (int tries = 0;; tries++) {
                 fd = openat(top(&s), name, flags | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY, OPEN_MODE);
                 if (fd >= 0) {
-                    fd = keep_regular(fd, label);
+                    fd = keep_regular(fd, flags, label);
                     e = errno;
                     goto out;
                 }
@@ -266,6 +285,7 @@ const struct strategy walk_beneath = {
     .name = "walk-beneath",
     .semantics = BENEATH,
     .unavailable = NULL,
+    .how = NULL,
     .prepare = prepare_beneath,
     .open = walk_open,
     .release = release,
@@ -275,6 +295,7 @@ const struct strategy walk_in_root = {
     .name = "walk-in-root",
     .semantics = IN_ROOT,
     .unavailable = NULL,
+    .how = NULL,
     .prepare = prepare_in_root,
     .open = walk_open,
     .release = release,

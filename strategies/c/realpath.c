@@ -77,6 +77,7 @@ const struct strategy realpath_check = {
     .name = "realpath",
     .semantics = BENEATH,
     .unavailable = NULL,
+    .how = NULL,
     .prepare = prepare,
     .open = open_realpath,
     .release = free,

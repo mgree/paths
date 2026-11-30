@@ -1,0 +1,230 @@
+"""This module counts the system calls each strategy makes per call, on the
+cells of the benchmark's sweeps, and writes the counts to a JSONL file. It
+builds the same trees and requests as harness/bench.py, from the same seed,
+and runs each strategy on each cell and target under strace -c.
+
+Counts don't depend on timing, so this needs neither bench mode nor a warm-up.
+Each strategy runs twice in the protocol's time mode, with no warm-up: once
+making one pass through the cell's requests, and once making two. The two runs
+start, read their requests and exit in the same way, so the second run's
+counts minus the first's are exactly one pass's calls. strace follows every
+thread, so a driver with background threads would add their calls too.
+
+The file starts with a header and ends with an end record. Each strategy,
+cell and target gets one record, holding the counts for one pass by system
+call and the outcomes of that pass's calls."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from contextlib import ExitStack
+from dataclasses import asdict
+from datetime import timedelta
+from pathlib import Path
+
+from harness import bench, system
+from protocol import client
+
+# Under strace a call takes far longer than when timed, so the timeout allows
+# more per call than harness/bench.py does.
+TIMEOUT_PER_CALL = timedelta(milliseconds=10)
+TIMEOUT_MARGIN = timedelta(seconds=30)
+
+# The request order doesn't change the counts, since every pass makes one call
+# for each request; any seed will do.
+ORDER_SEED = 1
+
+STRACE = ["strace", "--follow-forks", "--summary-only", "--summary-columns=name,calls,errors"]
+# The header strace gives those columns.
+SUMMARY_HEADER = ["syscall", "calls", "errors"]
+
+# One system call's count: how many calls, and how many of them failed.
+Counts = dict[str, tuple[int, int]]
+
+
+def parse_summary(text: str) -> Counts:
+    """Return the counts in a summary that strace writes with the columns
+    name, calls and errors. A call that never failed has an empty errors
+    column. The total line is left out. Raise ValueError if the summary
+    doesn't have exactly those columns, so a change in strace's output can't
+    be misread."""
+    lines = text.splitlines()
+    if not lines or lines[0].split() != SUMMARY_HEADER:
+        raise ValueError(f"strace's summary has columns {lines[:1]}, not {SUMMARY_HEADER}")
+    counts = {}
+    for line in lines[1:]:
+        fields = line.split()
+        if not fields or set(fields[0]) == {"-"} or fields[0] == "total":
+            continue
+        name, calls, *errors = fields
+        if len(errors) > 1:
+            raise ValueError(f"strace's summary has an extra column: {line!r}")
+        counts[name] = (int(calls), int(errors[0]) if errors else 0)
+    return counts
+
+
+def count(
+    driver: client.Driver, strategy: str, built: bench.Built, passes: int
+) -> tuple[client.Run, Counts]:
+    """Run strategy on built's requests under strace, making passes passes and
+    no warm-up. Return the run and the counts of every system call the driver
+    made, from start to exit."""
+    with tempfile.TemporaryDirectory() as tmp:
+        summary = Path(tmp) / "summary"
+        command = (*STRACE, "--output", str(summary), *client.absolute(driver.command))
+        timeout = passes * built.n_requests * TIMEOUT_PER_CALL + TIMEOUT_MARGIN
+        run = client.time(
+            command, timedelta(0), passes, ORDER_SEED, strategy, "read", built.root,
+            built.requests, cwd=built.cwd, timeout=timeout,
+        )  # fmt: skip
+        if run.failure:
+            return run, {}
+        return run, parse_summary(summary.read_text())
+
+
+def one_pass(one: Counts, two: Counts) -> Counts:
+    """Return the counts of one pass: those of a run of two passes minus those
+    of a run of one."""
+    out = {}
+    for name in sorted(one.keys() | two.keys()):
+        calls = two.get(name, (0, 0))[0] - one.get(name, (0, 0))[0]
+        errors = two.get(name, (0, 0))[1] - one.get(name, (0, 0))[1]
+        if calls < 0 or errors < 0:
+            raise ValueError(f"{name}: a run of two passes made fewer calls than a run of one")
+        if calls:
+            out[name] = (calls, errors)
+    return out
+
+
+def describe(counts: Counts, requests: int) -> str:
+    """Return a line giving the system calls per call, most frequent first."""
+    if not counts:
+        return "none"
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1][0], kv[0]))
+    parts = []
+    for name, (calls, errors) in ranked:
+        part = f"{name} {calls / requests:g}"
+        if errors:
+            part += f" ({errors / requests:g} failing)"
+        parts.append(part)
+    total = sum(c for c, _ in counts.values()) / requests
+    return f"{total:g}: " + ", ".join(parts)
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(description="Count each strategy's system calls per call.")
+    p.add_argument("--strategy", action="append", help="count only this strategy (repeatable)")
+    p.add_argument("--target", action="append", choices=list(bench.TARGETS), help="(repeatable)")
+    p.add_argument("--seed", type=int, default=1, help="the seed the trees are built from")
+    p.add_argument("--sweeps", type=Path, default=bench.SWEEPS, help="the sweeps to count")
+    p.add_argument("--driver", default="c", help="the driver to count (default: c)")
+    p.add_argument(
+        "--out", type=Path, help="results file (default: results/raw/syscalls-<time>.jsonl)"
+    )
+    p.add_argument("--no-build", action="store_true", help="do not build the driver first")
+    args = p.parse_args(argv)
+
+    if shutil.which("strace") is None:
+        p.error("strace isn't installed")
+    started = system.utc_now()
+    machine = system.describe(pinned=False)
+    # The trees are sized from the caches of the CPU bench mode pins to, the
+    # lowest one this process may use, so they match a bench session's.
+    cpu = min(os.sched_getaffinity(0))
+    caches = system.caches(cpu)
+
+    drivers = {d.name: d for d in client.load_drivers() if d.runs_here()}
+    if args.driver not in drivers:
+        p.error(f"no driver {args.driver!r} runs here (known: {', '.join(sorted(drivers))})")
+    driver = drivers[args.driver]
+    if not args.no_build:
+        client.build(driver)
+    offered = client.list_strategies(driver.command)
+    names = {s.name for s in offered}
+    unknown = sorted(set(args.strategy or ()) - names)
+    if unknown:
+        p.error(f"unknown strategy: {', '.join(unknown)}")
+    strategies = [
+        s for s in offered if not s.unavailable and (not args.strategy or s.name in args.strategy)
+    ]
+    targets = args.target or list(bench.TARGETS)
+    sweeps = bench.load_sweeps(args.sweeps)
+    cells = list(dict.fromkeys(c for cs in sweeps.values() for c in cs))
+    strace_version = subprocess.run(
+        ["strace", "--version"], capture_output=True, text=True, check=True
+    ).stdout.splitlines()[0]
+
+    stamp = started.replace("-", "").replace(":", "")
+    out_path = args.out or bench.RESULTS / f"syscalls-{stamp}.jsonl"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    failed = False
+    with ExitStack() as stack:
+        built, described = bench.build_trees(cells, targets, caches, args.seed, stack)
+        out = stack.enter_context(open(out_path, "x"))
+        bench._write(
+            out,
+            {
+                "kind": "header",
+                "started": started,
+                "commit": bench._git("rev-parse", "HEAD"),
+                "dirty": bool(bench._git("status", "--porcelain")),
+                "machine": machine,
+                "caches": caches,
+                "strace": strace_version,
+                "driver": bench._driver_record(driver),
+                "unavailable": {s.name: s.unavailable for s in offered if s.unavailable},
+                "how": {s.name: s.how for s in offered if s.how},
+                "options": {
+                    "targets": targets,
+                    "strategies": [s.name for s in strategies],
+                    "seed": args.seed,
+                    "bytes_per_dentry": bench.BYTES_PER_DENTRY,
+                },
+                "cells": [{**asdict(c), **described[c]} for c in cells],
+                "sweeps": {name: [asdict(c) for c in cs] for name, cs in sweeps.items()},
+            },
+        )
+        for b in built:
+            for s in strategies:
+                run1, counts1 = count(driver, s.name, b, 1)
+                run2, counts2 = count(driver, s.name, b, 2)
+                failure = run1.failure or run2.failure
+                counts = {} if failure else one_pass(counts1, counts2)
+                failed |= bool(failure)
+                bench._write(
+                    out,
+                    {
+                        "kind": "count",
+                        "target": b.target,
+                        "cell": asdict(b.cell),
+                        "strategy": s.name,
+                        "semantics": s.semantics,
+                        "requests": b.n_requests,
+                        "failure": failure,
+                        "outcomes": [
+                            {"ok": o.ok, "label": o.label, "count": o.count} for o in run1.outcomes
+                        ],
+                        "syscalls": {
+                            name: {"calls": c, "errors": e} for name, (c, e) in counts.items()
+                        },
+                    },
+                )
+                outcome = ", ".join("ok" if o.ok else f"error {o.label}" for o in run1.outcomes)
+                print(
+                    f"{b.target} {b.cell} {s.name} ({outcome}): "
+                    f"{failure or describe(counts, b.n_requests)}",
+                    file=sys.stderr,
+                )
+        bench._write(out, {"kind": "end", "finished": system.utc_now()})
+    print(out_path)
+    if failed:
+        sys.exit("At least one run failed; its record says why.")
+
+
+if __name__ == "__main__":
+    main()

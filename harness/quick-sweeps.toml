@@ -1,0 +1,18 @@
+# A short version of sweeps.toml's depth sweep, for checking that the
+# system-call counts run (python -m harness.syscalls --sweeps ...), as CI
+# does. The counts per call don't depend on the working set, so every cell
+# uses the smallest, which keeps the trees and the runs under strace small.
+
+[baseline]
+depth = 16
+working_set = "half-L2"
+
+[[sweep]]
+name = "depth"
+levels = [
+    { depth = 1 },
+    { depth = 4 },
+    { depth = 16 },
+    { depth = 64 },
+    { depth = 24, names = 200, fixture = "over-long-path" },
+]

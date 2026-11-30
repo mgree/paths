@@ -30,15 +30,26 @@
 // it, and IN_ROOT keeps it inside the root, as RESOLVE_BENEATH and
 // RESOLVE_IN_ROOT do. `list` prints these as the protocol's `beneath` and
 // `in_root`.
-enum semantics { BENEATH, IN_ROOT };
+enum semantics
+{
+    BENEATH,
+    IN_ROOT
+};
 
-struct strategy {
+struct strategy
+{
     const char *name;
     enum semantics semantics;
 
     // Returns why this host can't run the strategy, or NULL if it can. The
     // pointer itself is NULL for a strategy that every host can run.
     const char *(*unavailable)(void);
+
+    // Returns how the strategy runs on this host, for one that picks between
+    // ways of working when it starts, or NULL. `list` prints it after the
+    // semantics. The pointer itself is NULL for a strategy that works the same
+    // way on every host.
+    const char *(*how)(void);
 
     // Called once, before any call, with the root's absolute path. Returns
     // the strategy's state, or NULL with errno set.
@@ -57,10 +68,10 @@ struct strategy {
 // Every strategy this driver offers, NULL-terminated (strategies.c).
 extern const struct strategy *const strategies[];
 
-// Keep fd only if it is a regular file, clearing the O_NONBLOCK it was opened
-// with. Otherwise close it and return -1, with *label set for a special file,
-// or errno set if fstat or fcntl failed.
-int keep_regular(int fd, const char **label);
+// Keep fd only if it is a regular file, and set its file status flags back to
+// flags (without O_NONBLOCK). Otherwise close it and return -1, with *label
+// set for a special file, or errno set if fstat or fcntl failed.
+int keep_regular(int fd, int flags, const char **label);
 
 // Return root + "/" + path as a malloc'd string, or NULL with errno set
 // (common.c).
@@ -68,7 +79,8 @@ char *join(const char *root, const char *path);
 
 // The root as the descriptor-based strategies (walk-* and openat2-*) hold it:
 // a descriptor for the root directory, opened once, and the semantics.
-struct root {
+struct root
+{
     int fd;
     enum semantics semantics;
 };

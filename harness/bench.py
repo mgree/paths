@@ -17,15 +17,16 @@ marks the results as unpinned.
 
 Each run is a fresh driver process in the protocol's time mode. The driver
 goes through the tree's list of requests in passes, shuffled afresh each pass
-from the run's seed: one pass that isn't measured, then enough measured passes
-to make at least --calls calls, each timed into its outcome's histogram. Run
-n of every strategy uses seed n, so the same run of different strategies sees
-the same sequence of requests. The runs happen one at a time, so no two
-drivers compete for a core, its caches, or the directories they all walk. The
-harness pins itself, and so every driver, to one CPU, and leaves that CPU's
-hyperthread sibling idle. It runs the first run of every strategy, then the
-second of every strategy, and so on, so a slow drift in the machine is spread
-over all the strategies instead of landing on one.
+from the run's seed: passes that aren't measured until WARMUP has passed,
+then enough measured passes to make at least --calls calls, each timed into
+its outcome's histogram. Run n of every strategy uses seed n, so the same run
+of different strategies sees the same sequence of requests. The runs happen
+one at a time, so no two drivers compete for a core, its caches, or the
+directories they all walk. The harness pins itself, and so every driver, to
+one CPU, and leaves that CPU's hyperthread sibling idle. It runs the first run
+of every strategy, then the second of every strategy, and so on, so a slow
+drift in the machine is spread over all the strategies instead of landing on
+one.
 
 Before timing anything, the session builds one tree for each depth on each
 target, from treegen.forest and the session's seed, sized for the largest
@@ -70,7 +71,11 @@ TRIES = 3
 # 50,000 calls already agreed that closely; a sweep over this number should
 # settle it.
 CALLS = 100_000
-WARMUP_PASSES = 1
+# How long each run warms up for, at least, in whole passes over its requests.
+# When the warm-up was one pass, runs whose pass took well under a millisecond
+# often had a single call of 70 to 115 µs among their measured calls, and runs
+# with longer passes never did.
+WARMUP = timedelta(milliseconds=25)
 
 # A run's timeout allows this long per call, which is far longer than any
 # strategy takes, plus a margin for starting the driver and reading its
@@ -246,11 +251,12 @@ def conditions(cpu: int) -> dict:
     base_khz is the frequency the firmware currently guarantees, and with
     turbo off, intel_pstate caps the CPU there (max_khz). Under some laptop
     power profiles the firmware moves the guarantee between levels on its
-    own, which changes every strategy's time by the same ratio. The throttle
-    counters count, since boot, how often and for how long the hardware slowed
-    the CPU's core and its package for heat or power. The harness reads all
-    of this before and after each run, so the analysis can group runs by the
-    state they ran in. Any value this machine doesn't offer is None."""
+    own, which changes every strategy's time by the same ratio (more or
+    less). The throttle counters count, since boot, how often and for how
+    long the hardware slowed the CPU's core and its package for heat or
+    power. The harness reads all of this before and after each run, so the
+    analysis can group runs by the state they ran in. Any value this machine
+    doesn't offer is None."""
 
     def read(path: Path) -> int | None:
         try:
@@ -409,8 +415,10 @@ def bench(
     the CPU the runs are pinned to."""
     for t in built:
         passes = max(1, math.ceil(calls / t.n_requests))
-        made = (WARMUP_PASSES + passes) * t.n_requests
-        timeout = made * TIMEOUT_PER_CALL + TIMEOUT_MARGIN
+        # The warm-up can run one pass past WARMUP, since it stops only
+        # between passes.
+        made = (passes + 1) * t.n_requests
+        timeout = WARMUP + made * TIMEOUT_PER_CALL + TIMEOUT_MARGIN
         for n in range(1, runs + 1):
             for s in strategies[t.cell]:
                 # A run during which the firmware changed the CPU's guaranteed
@@ -422,7 +430,7 @@ def bench(
                 while discarded < TRIES:
                     before = conditions(cpu)
                     run = client.time(
-                        driver.command, WARMUP_PASSES, passes, n, s.name, "read", t.root,
+                        driver.command, WARMUP, passes, n, s.name, "read", t.root,
                         t.requests, cwd=t.cwd, timeout=timeout,
                     )  # fmt: skip
                     after = conditions(cpu)
@@ -449,7 +457,7 @@ def bench(
                         "run": n,
                         "seed": n,
                         "requests": t.n_requests,
-                        "warmup_passes": WARMUP_PASSES,
+                        "warmup_passes": run.warmup_passes,
                         "passes": passes,
                         "discarded": discarded,
                         "failure": run.failure,
@@ -581,10 +589,11 @@ def main(argv: list[str] | None = None) -> None:
                 "pinned_to": pinned_to,
                 "driver": _driver_record(driver),
                 "unavailable": {s.name: s.unavailable for s in offered if s.unavailable},
+                "how": {s.name: s.how for s in offered if s.how},
                 "options": {
                     "runs": args.runs,
                     "calls": args.calls,
-                    "warmup_passes": WARMUP_PASSES,
+                    "warmup_s": WARMUP.total_seconds(),
                     "targets": targets,
                     "strategies": [s.name for s in strategies],
                     "seed": args.seed,

@@ -454,3 +454,12 @@ def test_scan_and_snapshot_close_their_descriptors(tmp_path):
         scan(sb)
         snapshot_outside(sb)
         assert _open_fds() == fds
+
+
+def test_fixtures_load_where_python_lacks_newer_errnos(monkeypatch: pytest.MonkeyPatch) -> None:
+    # CI's Pythons were built with headers older than EFTYPE, so the fixtures
+    # that expect it must still load there.
+    import errno
+
+    monkeypatch.delattr(errno, "EFTYPE", raising=False)
+    assert [f.name for f in all_fixtures()] == IDS

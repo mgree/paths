@@ -473,7 +473,7 @@ def run_task(task: Task) -> Result:
 
 
 def build_racer() -> None:
-    subprocess.run(["make", "-s", "-C", str(RACER_DIR)], check=True, capture_output=True)
+    client.run_build(["make", "-s", "-C", str(RACER_DIR)])
 
 
 def plan(
@@ -583,10 +583,13 @@ def _run_races(ctx: BaseContext, races: list[Task], jobs: int) -> Iterator[Resul
         yield from pool.map(run_task, races, chunksize=1)
 
 
-def header(started: datetime, tasks: list[Task], options: dict) -> dict:
+def header(
+    started: datetime, tasks: list[Task], options: dict, how: dict[str, dict[str, str]]
+) -> dict:
     """The first line of a results file: when the run started, the code and host
-    it ran on, its options, and the command each driver ran with. The commands
-    come from the tasks themselves, so they are what actually ran."""
+    it ran on, its options, the command each driver ran with, and how each
+    strategy that depends on the host runs on this one. The commands come from
+    the tasks themselves, so they are what actually ran."""
 
     def git(*args: str) -> str:
         r = subprocess.run(["git", *args], cwd=client.REPO, capture_output=True, text=True)
@@ -612,6 +615,7 @@ def header(started: datetime, tasks: list[Task], options: dict) -> dict:
             }
             for name, command in commands.items()
         },
+        "how": how,
     }
 
 
@@ -839,7 +843,8 @@ def main(argv: list[str] | None = None) -> int:
         for d in drivers:
             client.build(d)
         build_racer()
-    offered = [s.name for d in drivers for s in client.list_strategies(d.check_command)]
+    listed = {d.name: client.list_strategies(d.check_command) for d in drivers}
+    offered = [s.name for ss in listed.values() for s in ss]
     check_names("strategy", args.strategy, offered)
     strategies = set(args.strategy) if args.strategy else None
 
@@ -861,7 +866,8 @@ def main(argv: list[str] | None = None) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     results = []
     with out.open("w") as f:
-        f.write(json.dumps(header(started, tasks, vars(args)), default=str) + "\n")
+        how = {name: {s.name: s.how for s in ss if s.how} for name, ss in listed.items()}
+        f.write(json.dumps(header(started, tasks, vars(args), how), default=str) + "\n")
         for r in itertools.chain(run_all(tasks, args.jobs), unavailable):
             f.write(json.dumps(asdict(r)) + "\n")
             results.append(r)

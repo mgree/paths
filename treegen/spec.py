@@ -42,6 +42,9 @@ MOUNT_REQUIRES = ("userns", "linux")
 # What [race] implies: the racer swaps names with renameat2's RENAME_EXCHANGE.
 RACE_REQUIRES = ("linux",)
 
+# Errno names that may not exist on every platform.
+ERRNOS_ELSEWHERE = {"EFTYPE"}
+
 
 class SpecError(ValueError):
     pass
@@ -226,7 +229,7 @@ def parse_expect(table: dict, where: str) -> Expect:
     elif result == "error":
         if err is None or file is not None:
             raise SpecError(f"{where}: result error needs errno and no file")
-        if not hasattr(errno_mod, err):
+        if not hasattr(errno_mod, err) and err not in ERRNOS_ELSEWHERE:
             raise SpecError(f"{where}: unknown errno {err!r}")
     elif file is not None or err is not None:
         raise SpecError(f"{where}: result refused takes no file or errno")

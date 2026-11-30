@@ -33,6 +33,7 @@ const struct strategy string_concat = {
     .name = "string-concat",
     .semantics = BENEATH,
     .unavailable = NULL,
+    .how = NULL,
     .prepare = prepare,
     .open = open_concat,
     .release = NULL,

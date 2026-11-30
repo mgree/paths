@@ -11,9 +11,9 @@ A given driver command `DRIVER` takes the following command-line arguments:
 
 ```
 DRIVER list
-DRIVER once                                 <strategy> <op> <root> <path>
-DRIVER race                       <seconds> <strategy> <op> <root> <path>
-DRIVER time <warmup-passes> <passes> <seed> <strategy> <op> <root> <requests>
+DRIVER once                                  <strategy> <op> <root> <path>
+DRIVER race                        <seconds> <strategy> <op> <root> <path>
+DRIVER time <warmup-seconds> <passes> <seed> <strategy> <op> <root> <requests>
 ```
 
 There are four modes:
@@ -22,9 +22,11 @@ There are four modes:
 - `once` makes one call: correctness checks, and cold-cache timing.
 - `race` makes calls until `<seconds>` have passed; this mode is used when the
   runner changes the tree underneath.
-- `time` makes passes through a list of requests: `<warmup-passes>` passes
-  unmeasured, then `<passes>` passes measured; this mode is used for
-  benchmarking.
+- `time` makes passes through a list of requests: unmeasured warm-up passes
+  until `<warmup-seconds>` have passed, then `<passes>` passes measured; this
+  mode is used for benchmarking. The warm-up makes whole passes only: the
+  driver checks the time between passes, never inside one, so the warm-up
+  lasts at least `<warmup-seconds>` and makes no passes when that is 0.
 
 Arguments:
 
@@ -46,14 +48,14 @@ Arguments:
   strategy unchanged. It is always the last argument and never parsed as an
   option, so it may be empty, begin with `-`, or be absolute. The requests in
   a `time` file are handed over the same way.
-- `<seconds>` is decimal, and may have a fractional part.
+- `<seconds>` and `<warmup-seconds>` are decimal, and may have a fractional
+  part.
 - `<requests>` names a file of requests, each one raw bytes followed by a NUL
   byte. A request may be empty or hold any byte but NUL; the file has one NUL
   per request, ends with a NUL, and holds at least one request. The driver
   reads the whole file before the first call, and makes one call per request
   in each pass.
-- `<warmup-passes>` and `<passes>` are decimal integers; `<passes>` is at
-  least 1. `<seed>` is a decimal integer from 0 to 2^64 - 1.
+- `<passes>` is a decimal integer, at least 1. `<seed>` is a decimal integer from 0 to 2^64 - 1.
 
 ## A single call
 
@@ -64,13 +66,18 @@ makes one call for each request in its file, once per pass.
 
 ## The order of requests in `time`
 
-Every driver makes the same calls in the same order for the same `<seed>`, so
-runs in different languages see the same sequence. The driver shuffles its
-list of requests at the start of every pass, warm-up passes included, with one
-generator that starts from `<seed>` and is never reset. The first pass is a
-shuffle too: the order in the file doesn't matter.
+Every driver makes the same measured calls in the same order for the same
+`<seed>`, so runs in different languages see the same sequence. The driver
+shuffles its list of requests at the start of every pass. The measured passes
+draw from one generator that starts from `<seed>` and is never reset. The
+warm-up passes draw from a second generator, started from `<seed>`'s bitwise
+complement (`<seed>` XOR 2^64 - 1), so the measured calls don't depend on how
+many warm-up passes there were. The warm-up shuffles a copy of the list, so
+the first measured pass starts from the list in the file's order. That pass
+shuffles too, so no pass makes its calls in the file's order.
 
-The generator is splitmix64. Its `state` is 64 bits, and starts as `<seed>`.
+The generator is splitmix64. Its `state` is 64 bits, and starts as `<seed>`,
+or as its complement for the warm-up.
 Each call to `next` does this, with arithmetic modulo 2^64:
 
 ```
@@ -109,6 +116,7 @@ OUTCOME <count> ok <dev> <ino>
 OUTCOME <count> ok
 OUTCOME <count> error <label>
 TIME <nanoseconds>
+WARMUP <passes>
 HIST <outcome> <lower> <count>
 ```
 
@@ -134,6 +142,7 @@ HIST <outcome> <lower> <count>
 - `TIME` (from `once` and `time`) is the total time of the measured calls, in
   nanoseconds, measured by the driver around the calls alone. The arithmetic
   mean is `TIME` divided by the `OUTCOME` counts' sum.
+- `WARMUP` (from `time` only) is the number of warm-up passes the driver made.
 - `HIST` (from `time` only) describes the distribution of each outcome's
   calls: `time` reads the clock around every call, and prints one line per
   nonempty bucket of each outcome. `<outcome>` is the index, from 0, of an
@@ -148,16 +157,21 @@ HIST <outcome> <lower> <count>
   + A call taking `v` ns falls in the bucket whose `<lower>` is `v` rounded
     down to a multiple of its width.
 
-`list` prints one line per strategy:
+`list` prints one line per strategy, in one of the following formats:
 
 ```
 STRATEGY <name> <semantics>
+STRATEGY <name> <semantics> <how>
 UNAVAILABLE <name> <semantics> <reason>
 ```
 
 - `<name>` uses `a-z`, `0-9` and `-`, and is unique within the driver.
 - `<semantics>` picks the expectations that judge the strategy: `beneath`
   (a fixture's `[expect]`) or `in_root` (`[expect.in_root]`).
+- `<how>` (optional) says how the strategy runs on this host, for a strategy
+  that picks between ways of working when it starts (`openat2` with or without
+  `OPENAT2_REGULAR`, say); it is the rest of the line. Results record it, so
+  runs on different hosts can be told apart, but never parse it.
 - `UNAVAILABLE` marks a strategy this host cannot run (no `openat2`, io_uring
   switched off); `<reason>` is the rest of the line.
 

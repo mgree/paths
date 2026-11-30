@@ -11,7 +11,7 @@
 
 #include "strategy.h"
 
-int keep_regular(int fd, const char **label) {
+int keep_regular(int fd, int flags, const char **label) {
     struct stat st;
     if (fstat(fd, &st) < 0) {
         int e = errno;
@@ -24,8 +24,10 @@ int keep_regular(int fd, const char **label) {
         *label = LABEL_NOT_REGULAR;
         return -1;
     }
-    int fl = fcntl(fd, F_GETFL);
-    if (fl < 0 || fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) < 0) {
+    // F_SETFL changes only the file status flags, such as O_NONBLOCK and
+    // O_APPEND, and ignores the access mode and creation flags in flags, so
+    // there is no need to read the current flags first.
+    if (fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0) {
         int e = errno;
         close(fd);
         errno = e;

@@ -69,6 +69,7 @@ const struct strategy logical = {
     .name = "logical",
     .semantics = BENEATH,
     .unavailable = NULL,
+    .how = NULL,
     .prepare = prepare,
     .open = open_logical,
     .release = NULL,

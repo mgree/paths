@@ -3,6 +3,7 @@ both of its commands. The rules tested here come from PROTOCOL.md, not from
 any one driver."""
 
 import os
+import time
 from datetime import timedelta
 
 import pytest
@@ -50,22 +51,24 @@ def test_every_mode_speaks_the_protocol(tmp_path, driver, command):
         assert race.failure is None and {o.ino for o in race.outcomes} == {ino}
 
 
-@pytest.mark.parametrize("warmup_passes", [0, 2])
+@pytest.mark.parametrize("warmup", [timedelta(0), timedelta(milliseconds=50)])
 @pytest.mark.parametrize("driver, command", COMMANDS)
-def test_time_calls_every_request_once_a_pass(tmp_path, driver, command, warmup_passes):
+def test_time_calls_every_request_once_a_pass(tmp_path, driver, command, warmup):
     """With requests that reach two files and one that is missing, each
     outcome's count is the number of passes times the requests that have it,
     whatever order the shuffle puts them in, with or without a warm-up, which
-    isn't counted."""
+    isn't counted. A warm-up lasts at least as long as asked, in whole passes,
+    and the driver says how many."""
     strategy = some_strategy(driver, command)
     with Sandbox(tmp_path) as sb:
         (sb.root / "f").write_text("x")
         (sb.root / "g").write_text("y")
         requests = tmp_path / "requests"
         client.write_requests(requests, ["f", "missing", "g", "f"])
+        start = time.monotonic()
         run = client.time(
             command,
-            warmup_passes,
+            warmup,
             5,  # passes
             7,  # seed
             strategy,
@@ -75,11 +78,15 @@ def test_time_calls_every_request_once_a_pass(tmp_path, driver, command, warmup_
             cwd=tmp_path,
             timeout=TIMEOUT,
         )
+        took = timedelta(seconds=time.monotonic() - start)
         assert run.failure is None and run.time_ns
         assert {(o.ok, o.count) for o in run.outcomes} == {(True, 15), (False, 5)}
         for o in run.outcomes:
             for lower, _ in o.hist:  # every bucket is named by its own lower bound
                 assert bucket(lower) == lower
+        assert run.warmup_passes is not None
+        assert (run.warmup_passes > 0) == (warmup > timedelta(0))
+        assert took >= warmup
 
 
 MISUSES = {
