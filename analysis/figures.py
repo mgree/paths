@@ -15,19 +15,30 @@ The main figures show one strategy of each family: the -beneath strategy of
 each pair that differs only in semantics. The supplementary figure in-root
 shows that each -in-root strategy costs what its -beneath twin does.
 
-    python -m analysis.figures results/sessions/bench-<time>.jsonl [--out DIR]
+The figure syscalls plots each strategy's median time per call against the
+system calls it makes per call, counted by harness.syscalls. It needs counts
+from the same driver binary as the benchmark session: the newest such file in
+results/raw or results/sessions, or one named with --syscalls. Without one,
+the module leaves the figure out and says so.
+
+With no session named, the module draws the newest one in results/sessions.
+
+    python -m analysis.figures [results/sessions/bench-<time>.jsonl] [--syscalls FILE] [--out DIR]
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import math
 import random
+import sys
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +49,11 @@ from harness.qualify import bucket_width, cell_name, figures, merged, problems, 
 from protocol.client import REPO
 
 OUT = REPO / "build" / "figures"
+# Where harness.syscalls writes its counts, and where finished sessions are kept.
+SESSIONS = REPO / "results" / "sessions"
+# Where to look for counts. Sessions come first, so that where both hold a
+# file of the same name, the figures name the copy kept with the sessions.
+COUNTS_DIRS = [SESSIONS, REPO / "results" / "raw"]
 
 # Each family's color, in the fixed order the categorical palette assigns
 # them. The order is the one that passes the palette checks for lines, which
@@ -1054,10 +1070,259 @@ def cdf(data: list[dict]) -> alt.LayerChart | alt.FacetChart:
     )
 
 
+# --- system calls ------------------------------------------------------------
+
+CALLS_WIDTH = 480
+CALLS_HEIGHT = 360
+# The one target the figure shows: on ext4 the times have the same shape, and
+# only realpath's counts differ, by the depth of the root's own path.
+CALLS_TARGET = "tmpfs"
+# How far apart, in pixels, the families that make the same calls at every
+# depth are drawn, so their points don't hide one another.
+CALLS_NUDGE = 7
+# How far right of the plot the families' key sits, in pixels.
+CALLS_KEY_OFFSET = 16
+
+
+def count_rows(records: list[dict]) -> dict[tuple[str, int, str], dict]:
+    """Return the counts in a session of harness.syscalls's depth sweep,
+    leaving out its level past PATH_MAX, by target, depth and strategy: the
+    system calls per call, in all and by name."""
+    header = records[0]
+    cells = [c for c in header["sweeps"]["depth"] if c["names"] is None]
+    out = {}
+    for r in records:
+        if r["kind"] != "count" or r["cell"] not in cells or r["failure"]:
+            continue
+        n = r["requests"]
+        by_name = sorted(r["syscalls"].items(), key=lambda kv: (-kv[1]["calls"], kv[0]))
+        out[r["target"], r["cell"]["depth"], r["strategy"]] = {
+            "per_call": sum(v["calls"] for _, v in by_name) / n,
+            "calls": ", ".join(f"{name} {v['calls'] / n:g}" for name, v in by_name),
+            "readlinks": r["syscalls"].get("readlink", {"calls": 0})["calls"] / n,
+        }
+    return out
+
+
+def realpath_fit(rows: list[dict]) -> tuple[float, float, float] | None:
+    """Return a fit of realpath's time per call, with rows' per_call,
+    readlinks and ns, as a cost per system call plus a cost per path
+    component its readlinks resolve. Its i-th readlink resolves a prefix of i
+    components, so n readlinks resolve n(n + 1) / 2. The fit minimizes the
+    relative errors, so every depth counts alike, as on a log axis. Return the
+    two costs and the calls each lookup makes besides its readlinks, or None
+    if that number differs between rows, or there are too few rows to fit."""
+    others = {r["per_call"] - r["readlinks"] for r in rows}
+    if len(rows) < 2 or len(others) != 1:
+        return None
+    # Each row, divided by its time, gives one equation a u + b v = 1.
+    eqs = [
+        (r["per_call"] / r["ns"], r["readlinks"] * (r["readlinks"] + 1) / 2 / r["ns"]) for r in rows
+    ]
+    uu = sum(u * u for u, _ in eqs)
+    uv = sum(u * v for u, v in eqs)
+    vv = sum(v * v for _, v in eqs)
+    su = sum(u for u, _ in eqs)
+    sv = sum(v for _, v in eqs)
+    det = uu * vv - uv * uv
+    if det == 0:
+        return None
+    return (su * vv - sv * uv) / det, (sv * uu - su * uv) / det, others.pop()
+
+
+def _listed(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def time_against_calls(
+    data: list[dict], counts: dict[tuple[str, int, str], dict]
+) -> alt.LayerChart | alt.FacetChart:
+    """Return each family's median time per call against the system calls it
+    makes per call, at each depth of the depth sweep, joined from shallowest
+    to deepest. A dashed line marks a fixed cost per system call, fitted to
+    the walk, so a family whose time grows only with its calls runs along it.
+    A dashed curve marks realpath_fit's fit to realpath. Families that make the same calls at every depth are drawn a few pixels
+    apart. openat2-walk is left out, since below PATH_MAX it runs the same
+    code as openat2."""
+    picked = []
+    for r in depth_sweep(data).rows:
+        key = (r["target"], r["depth"], r["strategy"])
+        if r["target"] != CALLS_TARGET or r["family"] == "openat2-walk" or key not in counts:
+            continue
+        picked.append(
+            {
+                "family": r["family"],
+                "strategy": r["strategy"],
+                "depth": r["depth"],
+                "ns": r["p50"],
+                **counts[key],
+            }
+        )
+    families = _shown(sorted(picked, key=lambda r: list(FAMILIES).index(r["family"])))
+    depths = sorted({r["depth"] for r in picked})
+
+    # Families whose counts match at every depth share an x position, so
+    # they are spread around it.
+    alike: dict[tuple, list[str]] = defaultdict(list)
+    for f in families:
+        series = tuple(sorted((r["depth"], r["per_call"]) for r in picked if r["family"] == f))
+        alike[series].append(f)
+    nudge = {}
+    for group in alike.values():
+        for i, f in enumerate(group):
+            nudge[f] = (i - (len(group) - 1) / 2) * CALLS_NUDGE
+    x_domain = _log_domain([r["per_call"] for r in picked])
+    # On a log axis, moving a point a fixed number of pixels multiplies its
+    # value by a fixed factor. Each point is drawn at x, its count times its
+    # family's factor; the tooltip gives the count itself.
+    decades_per_pixel = math.log10(x_domain[1] / x_domain[0]) / CALLS_WIDTH
+    area = dict(zip(depths, DEPTH_SIZES, strict=True))
+    for r in picked:
+        r["x"] = r["per_call"] * 10 ** (nudge[r["family"]] * decades_per_pixel)
+        r["dot_size"] = area[r["depth"]]
+
+    # The walk's cost per system call: the geometric mean over depths of its
+    # time over its calls, which is the least-squares fit of time = c calls on
+    # log axes.
+    walk = [r for r in picked if r["family"] == "walk"]
+    per_syscall = _geometric_mean([r["ns"] / r["per_call"] for r in walk]) if walk else None
+    realpath = [r for r in picked if r["family"] == "realpath"]
+    fit = realpath_fit(realpath)
+
+    y_scale, y_axis = _log_scale([r["ns"] for r in picked])
+    x = alt.X(
+        "x:Q",
+        scale=alt.Scale(type="log", domain=x_domain, nice=False),
+        axis=alt.Axis(values=_log_ticks(x_domain), format="~g"),
+        title="system calls per call (counted with strace)",
+    )
+    y = alt.Y("ns:Q", scale=y_scale, axis=y_axis, title="median time per call (ns)")
+    base = alt.Chart(alt.Data(values=picked)).encode(
+        x=x,
+        y=y,
+        color=_family_color(alt.Legend(title=None, values=families, offset=CALLS_KEY_OFFSET)),
+    )
+    lines = base.mark_line(strokeWidth=1.5).encode(order="depth:Q")
+    points = base.mark_point(filled=True, opacity=1).encode(
+        size=alt.Size("dot_size:Q", scale=None, legend=None),
+        tooltip=[
+            "strategy:N",
+            "depth:Q",
+            alt.Tooltip("per_call:Q", format="g", title="system calls per call"),
+            "calls:N",
+            alt.Tooltip("ns:Q", format=",.0f", title="median (ns)"),
+        ],
+    )
+    layers: list[alt.Chart] = []
+    if per_syscall is not None:
+        # The line runs across the part of the plot where it stays inside the
+        # time axis. Its label sits below it at its lower end, where the plot
+        # is empty.
+        lo = max(x_domain[0], y_scale.domain[0] / per_syscall)
+        hi = min(x_domain[1], y_scale.domain[1] / per_syscall)
+        reference = alt.Chart(
+            alt.Data(values=[{"x": c, "ns": c * per_syscall} for c in (lo, hi)])
+        ).encode(x=x, y=y)
+        layers.append(reference.mark_line(color=RULE_INK, strokeWidth=1, strokeDash=[4, 3]))
+        at = 2 * lo
+        layers.append(
+            alt.Chart(alt.Data(values=[{"x": at, "ns": at * per_syscall}]))
+            .mark_text(align="left", baseline="top", dx=8, fontSize=10,
+                       color=SECONDARY_INK, text=f"{per_syscall:.0f} ns per system call")
+            .encode(x=x, y=y)
+        )  # fmt: skip
+    if fit is not None:
+        # The curve runs across realpath's counts. Its label sits to the left
+        # of its upper end, above the strategies that make two calls.
+        per_call, per_component, others = fit
+        lo, hi = min(r["per_call"] for r in realpath), max(r["per_call"] for r in realpath)
+        steps = 40
+        curve = []
+        for i in range(steps + 1):
+            c = lo * (hi / lo) ** (i / steps)
+            n = c - others
+            curve.append({"x": c, "ns": per_call * c + per_component * n * (n + 1) / 2})
+        layers.append(
+            alt.Chart(alt.Data(values=curve))
+            .mark_line(color=RULE_INK, strokeWidth=1, strokeDash=[4, 3])
+            .encode(x=x, y=y)
+        )
+        layers.append(
+            alt.Chart(alt.Data(values=[curve[-1]]))
+            .mark_text(align="right", baseline="middle", dx=-24, fontSize=10, lineHeight=12,
+                       color=SECONDARY_INK,
+                       text=[f"{per_call:.0f} ns per system call",
+                             f"+ {per_component:.0f} ns per component its readlinks resolve"])
+            .encode(x=x, y=y)
+        )  # fmt: skip
+    inset = inset_key(
+        [
+            ("depth", [(("point", {"filled": True, "size": a, "color": SECONDARY_INK}), str(d))
+                       for d, a in area.items()]),
+        ],
+        right=CALLS_WIDTH - 6,
+        bottom=CALLS_HEIGHT - 6,
+    )  # fmt: skip
+    same = [g for g in alike.values() if len(g) > 1]
+    subtitle = [
+        f"one point per depth, {CALLS_TARGET}, working set half the L3"
+        + "".join(f"; {_listed(g)} make the same calls" for g in same),
+        "openat2-walk is left out: below PATH_MAX it runs openat2",
+    ]
+    return alt.layer(*layers, lines, points, *inset).properties(
+        width=CALLS_WIDTH,
+        height=CALLS_HEIGHT,
+        title=alt.Title(
+            "Median time against system calls per call", subtitle=subtitle, anchor="start"
+        ),
+    )
+
+
+def find_counts(header: dict) -> Path | None:
+    """Return the newest finished file of counts made with the same driver
+    binary as the session whose header this is, or None."""
+    files = sorted(
+        (f for d in COUNTS_DIRS for f in d.glob("syscalls-*.jsonl")),
+        key=lambda f: f.name,
+        reverse=True,
+    )
+    for f in files:
+        lines = f.read_text().splitlines()
+        if not lines or json.loads(lines[-1])["kind"] != "end":
+            continue
+        if json.loads(lines[0])["driver"]["sha256"] == header["driver"]["sha256"]:
+            return f
+    return None
+
+
+def find_correctness(header: dict) -> str:
+    """Return where the correctness results the session used are: the copy
+    in results/sessions with the same name and contents, if there is one,
+    else the path the session recorded, saying if it no longer has the
+    same contents. The session's own record names the file it read, which
+    is usually in results/raw."""
+    check = header["correctness"]
+    if check is None:
+        return "none (no cell names a fixture)"
+    recorded = Path(check["file"])
+
+    def same(path: Path) -> bool:
+        return path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == check["sha256"]
+
+    copy = SESSIONS / recorded.name
+    if same(copy):
+        return str(copy)
+    if same(recorded):
+        return str(recorded)
+    return f"{recorded} (missing, or changed since the session read it)"
+
+
 # --- output --------------------------------------------------------------------
 
-# The figures in the order the preview shows them: the headline results
-# first, then the sweeps, then the supplementary in-root check.
+# The figures drawn from a benchmark session, in the order the preview shows
+# them: the headline results first, then the sweeps, then the supplementary
+# in-root check. The syscalls figure, drawn from counts, follows the depth
+# sweep's figures.
 FIGURES = {
     "slowdowns": slowdowns,
     "cdf": cdf,
@@ -1078,9 +1343,14 @@ def write(chart: alt.TopLevelMixin, out: Path, name: str) -> None:
     (out / f"{name}.png").write_bytes(vlc.vegalite_to_png(spec, scale=2))
 
 
-def preview_page(session: str, names: list[str]) -> str:
+def preview_page(session: str, names: list[str], sources: dict[str, str]) -> str:
     """Return a page that shows every figure's PNG, in order, each under its
-    name, for looking at the figures together."""
+    name, for looking at the figures together, below the files the figures
+    come from."""
+    sources_html = "\n".join(
+        f"<li>{html.escape(what)}: <code>{html.escape(where)}</code></li>"
+        for what, where in sources.items()
+    )
     figures_html = "\n".join(
         f'<section id="{n}"><h2><a href="#{n}">{n}</a></h2><img src="{n}.png" alt="{n}"></section>'
         for n in names
@@ -1099,6 +1369,7 @@ def preview_page(session: str, names: list[str]) -> str:
   img {{ max-width: 100%; height: auto; border: 1px solid {GRID}; }}
 </style>
 <h1>Figures from {html.escape(session)}</h1>
+<ul>{sources_html}</ul>
 <nav>{contents}</nav>
 {figures_html}
 </html>
@@ -1107,9 +1378,23 @@ def preview_page(session: str, names: list[str]) -> str:
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="Draw the figures for a qualified benchmark session.")
-    p.add_argument("session", type=Path)
+    p.add_argument(
+        "session", type=Path, nargs="?", help=f"(default: the newest session in {SESSIONS})"
+    )
+    p.add_argument(
+        "--syscalls",
+        type=Path,
+        help="counts from harness.syscalls (default: the newest from the same driver binary)",
+    )
     p.add_argument("--out", type=Path, default=OUT, help=f"where to write them (default {OUT})")
     args = p.parse_args(argv)
+    if args.session is None:
+        # Session files are named by the time they started, so the last name
+        # is the newest.
+        sessions = sorted(SESSIONS.glob("bench-*.jsonl"))
+        if not sessions:
+            p.error(f"no sessions in {SESSIONS}; name one")
+        args.session = sessions[-1]
 
     records = [json.loads(line) for line in args.session.read_text().splitlines()]
     found = problems(records)
@@ -1119,10 +1404,34 @@ def main(argv: list[str] | None = None) -> None:
             + "\n".join(f"  {why}" for why in found)
         )
     data = rows(records)
-    args.out.mkdir(parents=True, exist_ok=True)
+    sources = {
+        "session": str(args.session),
+        "correctness results": find_correctness(records[0]),
+    }
+    charts: dict[str, Callable[[], alt.TopLevelMixin]] = {}
     for name, draw in FIGURES.items():
+        charts[name] = partial(draw, data)
+        if name == "depth-scaling":
+            counts_file = args.syscalls or find_counts(records[0])
+            if counts_file is None:
+                sources["system-call counts"] = "none from this session's driver binary"
+                continue
+            sources["system-call counts"] = str(counts_file)
+            counts = [json.loads(line) for line in counts_file.read_text().splitlines()]
+            if counts[0]["driver"]["sha256"] != records[0]["driver"]["sha256"]:
+                print(
+                    f"{counts_file} comes from a different driver binary than the session.",
+                    file=sys.stderr,
+                )
+            charts["syscalls"] = partial(time_against_calls, data, count_rows(counts))
+    # The names are right-aligned, so the paths after them line up.
+    width = max(len(what) for what in sources) + 1
+    for what, where in sources.items():
+        print(f"{what:>{width}}: {where}", file=sys.stderr)
+    args.out.mkdir(parents=True, exist_ok=True)
+    for name, draw in charts.items():
         chart = (
-            draw(data)
+            draw()
             .configure_view(stroke=None)
             .configure_axis(
                 gridColor=GRID,
@@ -1134,7 +1443,7 @@ def main(argv: list[str] | None = None) -> None:
         write(chart, args.out, name)
         print(args.out / f"{name}.svg")
     preview = args.out / "preview.html"
-    preview.write_text(preview_page(args.session.name, list(FIGURES)))
+    preview.write_text(preview_page(args.session.name, list(charts), sources))
     print(preview)
 
 
