@@ -84,6 +84,24 @@ jobs:
       - name: Lint the Rust driver
         run: cargo clippy --locked --release --manifest-path strategies/rust/Cargo.toml -- -D warnings
 
+      # The runner image's Go can be older than the one go.mod names, so this
+      # installs that one, and caches downloaded modules keyed on go.sum.
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: strategies/go/go.mod
+          cache-dependency-path: strategies/go/go.sum
+
+      # gofmt -l lists the files it would change, and exits 0 either way.
+      - name: Formatting of the Go driver
+        run: test -z "$(gofmt -l strategies/go | tee /dev/stderr)"
+
+      - name: Vet the Go driver
+        run: go vet -C strategies/go ./...
+
+      # go.mod pins staticcheck's version with a tool directive.
+      - name: Lint the Go driver
+        run: go tool -C strategies/go staticcheck ./...
+
       - name: Tests
         run: .venv/bin/pytest -v
 
@@ -97,5 +115,5 @@ jobs:
       - name: Correctness suite, under every root shape
         run: .venv/bin/python -m runner.check --root-shape all
 
-      - name: Correctness suite under valgrind (descriptor and memory leaks)
+      - name: Correctness suite under valgrind (leaked descriptors, and memory where memcheck runs)
         run: .venv/bin/python -m runner.check --valgrind

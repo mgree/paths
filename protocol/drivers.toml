@@ -11,3 +11,18 @@ platforms = ["linux"]
 build = [["cargo", "build", "--release", "--quiet", "--manifest-path", "strategies/rust/Cargo.toml"]]
 command = ["strategies/rust/target/release/driver"]  # serves correctness runs too
 platforms = ["linux"]
+
+[go]
+# The second build is for the runner's valgrind mode: the valgrind tag makes
+# the runtime tell valgrind where each goroutine's stack is, and without it
+# valgrind often can't say where a descriptor was opened.
+build = [
+    ["go", "build", "-C", "strategies/go", "-o", "build/driver", "."],
+    ["go", "build", "-C", "strategies/go", "-tags=valgrind", "-o", "build/driver-valgrind", "."],
+]
+command = ["strategies/go/build/driver"]  # serves correctness runs too
+platforms = ["linux"]
+
+[go.valgrind]
+command = ["strategies/go/build/driver-valgrind"]  # built with -tags=valgrind
+memcheck = false  # memcheck reports errors in the Go runtime on every run
