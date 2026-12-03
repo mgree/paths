@@ -67,18 +67,25 @@ DEFAULT_BASE = Path("/dev/shm")
 RACER_DIR = client.REPO / "runner" / "racer"
 RACER = RACER_DIR / "build" / "racer"
 
-# Run memcheck with descriptor tracking. A leaked descriptor, a memory error or
-# a memory leak makes valgrind exit with VALGRIND_ERROR_EXITCODE, which the
-# runner records as a driver failure. Valgrind can't run the sanitizer build, so
-# it runs the optimized one.
+# Valgrind always tracks descriptors, and checks memory too unless the driver's
+# registry entry turns memcheck off. A leaked descriptor, a memory error or a
+# memory leak makes valgrind exit with VALGRIND_ERROR_EXITCODE, which the
+# runner records as a driver failure. The suppressions cover descriptors that a
+# language's runtime keeps open until it exits.
 VALGRIND_ERROR_EXITCODE = 99
-VALGRIND = (
-    "valgrind",
-    "-q",
-    "--track-fds=yes",
-    "--leak-check=full",
-    f"--error-exitcode={VALGRIND_ERROR_EXITCODE}",
-)
+VALGRIND_SUPPRESSIONS = Path(__file__).parent / "valgrind.supp"
+
+
+def valgrind_prefix(memcheck: bool) -> tuple[str, ...]:
+    """Return the valgrind command line that comes before the driver's."""
+    return (
+        "valgrind",
+        "-q",
+        "--track-fds=yes",
+        *(("--leak-check=full",) if memcheck else ("--tool=none",)),
+        f"--error-exitcode={VALGRIND_ERROR_EXITCODE}",
+        f"--suppressions={VALGRIND_SUPPRESSIONS}",
+    )
 
 
 @dataclass(frozen=True)
@@ -492,7 +499,7 @@ def plan(
     tasks, unavailable = [], []
     for d in drivers:
         if valgrind:
-            command = (*VALGRIND, *client.absolute(d.command))
+            command = (*valgrind_prefix(d.memcheck), *client.absolute(d.valgrind_command))
         else:
             command = tuple(client.absolute(d.check_command))
         for s in client.list_strategies(d.check_command):
@@ -811,7 +818,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--base", default=str(DEFAULT_BASE), help="where sandboxes go")
     p.add_argument("--no-build", action="store_true", help="do not build the drivers first")
     p.add_argument(
-        "--valgrind", action="store_true", help="run the optimized drivers under valgrind"
+        "--valgrind",
+        action="store_true",
+        help="run the drivers under valgrind (drivers.toml says how)",
     )
     p.add_argument(
         "--out", type=Path, help="results file (default: results/raw/check-<start>.jsonl)"

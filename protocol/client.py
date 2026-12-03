@@ -47,10 +47,12 @@ class ProtocolError(Exception):
 @dataclass(frozen=True)
 class Driver:
     name: str
-    build: tuple[str, ...]
+    build: tuple[tuple[str, ...], ...]  # commands, run in order
     command: tuple[str, ...]  # for timing
     check_command: tuple[str, ...]  # for correctness
     platforms: tuple[str, ...]
+    valgrind_command: tuple[str, ...]  # for the correctness runner's valgrind mode
+    memcheck: bool  # whether that mode checks memory as well as descriptors
 
     def runs_here(self) -> bool:
         return any(sys.platform.startswith(p) for p in self.platforms)
@@ -69,14 +71,22 @@ def load_drivers(path: Path = REGISTRY) -> list[Driver]:
                     f"{path}: [{name}] platform {platform!r} is not a sys.platform value"
                     f" (one of {', '.join(PLATFORMS)})"
                 )
+        build = t.get("build", [])
+        if not all(isinstance(c, list) and all(isinstance(a, str) for a in c) for c in build):
+            raise ValueError(
+                f"{path}: [{name}] build must be a list of commands, each a list of strings"
+            )
         command = tuple(t["command"])
+        valgrind = t.get("valgrind", {})
         drivers.append(
             Driver(
                 name=name,
-                build=tuple(t.get("build", ())),
+                build=tuple(tuple(c) for c in build),
                 command=command,
                 check_command=tuple(t.get("check_command", command)),
                 platforms=tuple(t["platforms"]),
+                valgrind_command=tuple(valgrind.get("command", command)),
+                memcheck=valgrind.get("memcheck", True),
             )
         )
     return drivers
@@ -98,8 +108,8 @@ def run_build(command: list[str] | tuple[str, ...]) -> None:
 
 
 def build(driver: Driver) -> None:
-    if driver.build:
-        run_build(driver.build)
+    for command in driver.build:
+        run_build(command)
 
 
 def absolute(command: tuple[str, ...]) -> list[str]:

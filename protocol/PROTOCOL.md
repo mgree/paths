@@ -199,7 +199,7 @@ one table per driver, named after its language:
 
 ```toml
 [c]
-build = ["make", "-C", "strategies/c"]
+build = [["make", "-C", "strategies/c"]]
 command = ["strategies/c/build/driver"]
 check_command = ["strategies/c/build/driver-check"]
 platforms = ["linux"]
@@ -211,9 +211,18 @@ platforms = ["linux"]
 - `check_command` (optional) is the command the correctness runner uses. It is
   meant for a build with extra checking, such as sanitizers, and defaults to
   `command`. Both commands must follow this protocol.
-- `build` (optional) runs from the repository root before the driver is used.
-  It should do nothing when the build is up to date, because the runner and
-  the tests run it often.
+- `build` (optional) is a list of commands, run in order from the repository
+  root before the driver is used. Each command should do nothing when its build
+  is up to date, because the runner and the tests run them often.
+- `valgrind` (optional) is a table that says how the correctness runner's
+  valgrind mode runs the driver. That mode always checks for leaked
+  descriptors.
+  + `command` is the command it runs, and defaults to `command`. Go's names
+    a build with `-tags=valgrind`, whose runtime tells valgrind where each
+    goroutine's stack is, so that valgrind can say where a descriptor was
+    opened.
+  + `memcheck` (default `true`) says whether it also checks memory. Set it
+    to `false` for a runtime that memcheck misreads, such as Go's.
 - `platforms` lists the values of Python's
   [`sys.platform`](https://docs.python.org/3/library/sys.html#sys.platform)
   that the driver runs on, such as `linux` or `darwin`. On any other host, the

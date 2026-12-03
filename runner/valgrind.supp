@@ -1,0 +1,22 @@
+# Valgrind suppressions for the correctness runner's valgrind mode. Each one
+# matches the innermost frames of the call that opened a descriptor which a
+# language's runtime keeps open until the program exits.
+
+# Go: the netpoller's epoll descriptor and the eventfd that wakes it, opened
+# the first time the program opens a file.
+{
+   go-netpoller
+   CoreError:FdNotClosed
+   fun:internal/runtime/syscall/linux.Syscall6
+   fun:runtime.netpollinit
+}
+
+# Go: the cgroup's cpu.max, which the runtime keeps open so that it can
+# change GOMAXPROCS when the CPU limit changes.
+{
+   go-cgroup-cpu-limit
+   CoreError:FdNotClosed
+   fun:internal/runtime/syscall/linux.Syscall6
+   fun:internal/runtime/syscall/linux.Open
+   fun:internal/runtime/cgroup.OpenCPU
+}

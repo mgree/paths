@@ -94,11 +94,16 @@ def test_list_rejects_anything_else(stdout, msg):
     [
         ('[x]\ncommand = ["x"]\n', "has no platforms"),
         ('[x]\ncommand = ["x"]\nplatforms = ["macos"]\n', "not a sys.platform value"),
+        (
+            '[x]\nbuild = ["make", "-C", "x"]\ncommand = ["x"]\nplatforms = ["linux"]\n',
+            "build must be a list of commands",
+        ),
     ],
 )
 def test_registry_rejects_a_driver_that_could_never_run(tmp_path, table, msg):
     """A driver with no platforms, or with a name that sys.platform never has,
-    would silently never run."""
+    would silently never run. A build written as one command, not a list of
+    them, would run each word as a command."""
     path = tmp_path / "drivers.toml"
     path.write_text(table)
     with pytest.raises(ValueError, match=msg):

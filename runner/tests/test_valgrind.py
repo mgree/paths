@@ -1,6 +1,6 @@
-"""The runner's valgrind mode must catch a leaked descriptor. Valgrind only
-counts descriptor leaks as errors in recent versions, so check the one we have
-rather than trust it."""
+"""The runner's valgrind mode must catch a leaked descriptor, with memcheck and
+without it. Valgrind only counts descriptor leaks as errors in recent
+versions, so check the one we have rather than trust it."""
 
 import shutil
 import subprocess
@@ -32,11 +32,14 @@ SOURCE = client.REPO / "strategies" / "c" / "tests" / "fdleak.c"
     ],
     ids=["leaks", "closes"],
 )
-def test_valgrind_mode_fails_on_a_leaked_descriptor(tmp_path, args, status, meaning):
+@pytest.mark.parametrize("memcheck", [True, False], ids=["memcheck", "descriptors-only"])
+def test_valgrind_mode_fails_on_a_leaked_descriptor(tmp_path, args, status, meaning, memcheck):
     assert check.VALGRIND_ERROR_EXITCODE != 0, (
         "--error-exitcode must be nonzero, or errors pass as success"
     )
     fdleak = tmp_path / "fdleak"
     subprocess.run(["cc", "-g", "-o", str(fdleak), str(SOURCE)], check=True)
-    r = subprocess.run([*check.VALGRIND, str(fdleak), *args], capture_output=True, text=True)
+    r = subprocess.run(
+        [*check.valgrind_prefix(memcheck), str(fdleak), *args], capture_output=True, text=True
+    )
     assert r.returncode == status, f"{meaning}\n{r.stderr}"
