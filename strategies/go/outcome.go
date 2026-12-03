@@ -45,8 +45,13 @@ var labels = map[string]string{
 // them apart from errno names. An error the driver doesn't know is labeled
 // by its message, with dashes for spaces.
 func label(err error) string {
-	if errors.Is(err, errEscape) {
+	switch {
+	case errors.Is(err, errEscape):
 		return "escape"
+	case errors.Is(err, errors.ErrUnsupported):
+		return "unsupported" // PROTOCOL.md reserves this label
+	case errors.Is(err, fs.ErrInvalid):
+		return "invalid" // an fs.FS refusing a name that fs.ValidPath rejects
 	}
 	if pe, ok := errors.AsType[*fs.PathError](err); ok {
 		err = pe.Err

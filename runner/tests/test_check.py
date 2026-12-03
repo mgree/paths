@@ -254,6 +254,20 @@ def test_one_bad_call_fails_a_race():
     assert reason == "wanted refused, got ok outside (1 of 1000 calls)"
 
 
+def test_an_unsupported_op_fails_but_never_as_a_refusal():
+    """A strategy that can't make the op at all reports unsupported, which is
+    an error and so would pass a fixture that expects a refusal. The runner
+    fails it as unsupported instead, never skips it. If anything else
+    happened too, the attempt is judged as usual."""
+    verdict, _ = check.judge(REFUSE, "beneath", attempt(label=check.UNSUPPORTED_LABEL))
+    assert verdict == check.Verdict.UNSUPPORTED and verdict.status == "fail"
+    wrote = attempt(label=check.UNSUPPORTED_LABEL, outside_changed=["secret"])
+    assert check.judge(REFUSE, "beneath", wrote)[0] == check.Verdict.ESCAPED
+    mixed = attempt(label=check.UNSUPPORTED_LABEL)
+    mixed.outcomes.append(check.Seen(count=1, ok=False, label="ELOOP", identity=None, reached=None))
+    assert check.judge(REFUSE, "beneath", mixed)[0] == check.Verdict.PASSED
+
+
 def test_ok_must_reach_the_expected_file():
     fx = parse_fixture(
         {

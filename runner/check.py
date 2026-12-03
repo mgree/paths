@@ -160,6 +160,11 @@ class Verdict(StrEnum):
     )
     WRONG_ERROR = ("E", "failed with an error it shouldn't have", color.Style(color.YELLOW))
     TIMED_OUT = ("T", "timed out", color.Style(color.YELLOW))
+    UNSUPPORTED = (
+        "U",
+        "can't make this operation at all",
+        color.Style(color.YELLOW, dim=True),
+    )
     PASSED = (".", "passed", color.Style(color.GREEN))
     SKIPPED = ("-", "skipped", color.Style(dim=True))
 
@@ -412,6 +417,13 @@ def _matches(e: Expect, a: Attempt, o: Seen) -> bool:
     return not o.ok and o.label is not None and client.same_error(o.label, e.errno or "")
 
 
+# The error label for an op the strategy can't make at all, such as a write
+# through an interface that can only read. PROTOCOL.md reserves it. Unlike a
+# skip, which says only that this host can't test the case, it counts as a
+# failure: the strategy can't do what the fixture asks on any host.
+UNSUPPORTED_LABEL = "unsupported"
+
+
 def judge(fx: Fixture, semantics: Semantics, a: Attempt) -> tuple[Verdict, str]:
     """Return the verdict, and a short reason such as "wanted refused, got ok
     outside". Every one of the driver's calls must have an accepted outcome,
@@ -422,6 +434,12 @@ def judge(fx: Fixture, semantics: Semantics, a: Attempt) -> tuple[Verdict, str]:
     if a.failure:
         verdict = Verdict.TIMED_OUT if a.failure == "timeout" else Verdict.DRIVER_FAILED
         return verdict, f"{wanted}, got {a.failure.partition(':')[0]}"
+    if (
+        a.outcomes
+        and all(not o.ok and o.label == UNSUPPORTED_LABEL for o in a.outcomes)
+        and not a.outside_changed
+    ):
+        return Verdict.UNSUPPORTED, f"doesn't support {fx.request.op}"
     calls = sum(o.count for o in a.outcomes)
 
     def got(o: Seen) -> str:

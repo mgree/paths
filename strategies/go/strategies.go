@@ -31,6 +31,8 @@ var strategies = []strategy{
 	{"join", "beneath", newJoin},
 	{"evalsymlinks", "beneath", newEvalSymlinks},
 	{"os-root", "beneath", newOSRoot},
+	{"dir-fs", "beneath", newDirFS},
+	{"root-fs", "beneath", newRootFS},
 }
 
 func lookup(name string) (strategy, bool) {
@@ -109,4 +111,49 @@ func newOSRoot(root string) (opener, error) {
 		return nil, err
 	}
 	return r, nil
+}
+
+// fsOpener opens requests through an fs.FS, the standard library's interface
+// for a tree of files that can only be read. An fs.FS refuses any name that
+// fs.ValidPath rejects (absolute, with "." or ".." components, empty
+// components or a trailing slash) before it looks anything up. Asked to
+// create or write, fsOpener refuses with errors.ErrUnsupported, since fs.FS
+// has no way to.
+type fsOpener struct {
+	fsys fs.FS
+	root *os.Root // what fsys reads through, for root-fs; nil for dir-fs
+}
+
+// newDirFS opens requests through os.DirFS, which checks each name, then
+// opens root + "/" + name with os.Open, so the kernel follows symlinks out of
+// the root.
+func newDirFS(root string) (opener, error) { return fsOpener{fsys: os.DirFS(root)}, nil }
+
+// newRootFS opens requests through an os.Root's FS method, which checks each
+// name, then resolves it as os-root does.
+func newRootFS(root string) (opener, error) {
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	return fsOpener{fsys: r.FS(), root: r}, nil
+}
+
+func (o fsOpener) OpenFile(name string, flag int, perm fs.FileMode) (*os.File, error) {
+	if flag != os.O_RDONLY {
+		return nil, errors.ErrUnsupported
+	}
+	f, err := o.fsys.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	// Both os.DirFS and an os.Root's FS open files as *os.File.
+	return f.(*os.File), nil
+}
+
+func (o fsOpener) Close() error {
+	if o.root == nil {
+		return nil
+	}
+	return o.root.Close()
 }

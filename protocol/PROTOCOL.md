@@ -136,6 +136,11 @@ HIST <outcome> <lower> <count>
     label when it refuses for its own reasons (`escape` for a path that would
     leave the root, `not-regular` for a FIFO opened as a file). Lowercase
     keeps such labels apart from errno names.
+  + `unsupported` is reserved for a strategy that can't make the operation
+    at all, such as one built on an interface that can only read, asked to
+    write. The runner records the fixture as unsupported for that strategy,
+    not as a refusal, as long as every call reported it and nothing outside
+    the root changed. Unsupported counts as a failure.
   + Any of an errno's names will do where it has several (`EAGAIN` and
     `EWOULDBLOCK`, say): the runner compares errno labels by their value on
     the host. An errno the driver cannot name is `E<number>`, such as `E133`.
