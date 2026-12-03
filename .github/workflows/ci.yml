@@ -75,6 +75,15 @@ jobs:
       - name: Static analysis of the C driver
         run: make -C strategies/c analyze
 
+      # The runner image comes with a stable Rust toolchain, rustfmt and
+      # clippy. --locked stops cargo from changing Cargo.lock, so CI builds
+      # the dependency versions that are committed.
+      - name: Formatting of the Rust driver
+        run: cargo fmt --check --manifest-path strategies/rust/Cargo.toml
+
+      - name: Lint the Rust driver
+        run: cargo clippy --locked --release --manifest-path strategies/rust/Cargo.toml -- -D warnings
+
       - name: Tests
         run: .venv/bin/pytest -v
 
