@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# The Rust driver. One release build serves both timing and correctness runs:
+# safe Rust has no memory errors for a sanitizer build to catch, and the crate
+# forbids unsafe code, so there is nothing for Miri to check either.
+
+[package]
+name = "paths-driver"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[[bin]]
+name = "driver"
+path = "src/main.rs"
+
+[dependencies]
+# For errno names, which the standard library doesn't have, and umask.
+nix = { version = "0.31", default-features = false, features = ["fs"] }
+
+[lints.rust]
+unsafe_code = "forbid"

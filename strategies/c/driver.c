@@ -134,7 +134,12 @@ struct outcome {
     // the opened file's identity, from fstat; dev==ino==0 when the mode skips fstat
     dev_t dev;
     ino_t ino;
-    char label[32];
+    // Why the call failed: the strategy's own label (one of the LABEL_ strings
+    // in strategy.h), or, when that is NULL, the errno. They are kept as they
+    // are and named only when printed, so a failing call isn't timed
+    // formatting its label.
+    const char *label;
+    int err;
     uint64_t count;
     uint64_t *hist; // BUCKETS counts in time mode, NULL otherwise
 };
@@ -144,17 +149,14 @@ struct outcomes {
     size_t n, cap;
 };
 
-static void error_label(char out[32], int err, const char *label) {
-    if (label != NULL) {
-        snprintf(out, 32, "%s", label);
-        return;
+// Whether two outcomes failed for the same reason. Labels are compared by
+// their text, since the same string literal in two files need not be one
+// object.
+static bool same_failure(const struct outcome *a, const struct outcome *b) {
+    if (a->label != NULL || b->label != NULL) {
+        return a->label != NULL && b->label != NULL && strcmp(a->label, b->label) == 0;
     }
-    const char *name = strerrorname_np(err);
-    if (name != NULL) {
-        snprintf(out, 32, "%s", name);
-    } else {
-        snprintf(out, 32, "E%d", err);
-    }
+    return a->err == b->err;
 }
 
 // Add one outcome to the tally, and return the tallied outcome. The search is
@@ -165,8 +167,8 @@ static void error_label(char out[32], int err, const char *label) {
 static struct outcome *count(struct outcomes *os, const struct outcome *o, bool with_hist) {
     for (size_t i = 0; i < os->n; i++) {
         struct outcome *x = &os->v[i];
-        if (x->ok == o->ok && x->dev == o->dev &&
-            x->ino == o->ino && strcmp(x->label, o->label) == 0) {
+        if (x->ok == o->ok && x->dev == o->dev && x->ino == o->ino &&
+            (o->ok || same_failure(x, o))) {
             x->count++;
             return x;
         }
@@ -203,8 +205,12 @@ static void print_outcomes(const struct outcomes *os, bool identify) {
                    (uintmax_t)o->ino);
         } else if (o->ok) {
             printf("OUTCOME %" PRIu64 " ok\n", o->count);
-        } else {
+        } else if (o->label != NULL) {
             printf("OUTCOME %" PRIu64 " error %s\n", o->count, o->label);
+        } else if (strerrorname_np(o->err) != NULL) {
+            printf("OUTCOME %" PRIu64 " error %s\n", o->count, strerrorname_np(o->err));
+        } else {
+            printf("OUTCOME %" PRIu64 " error E%d\n", o->count, o->err);
         }
     }
 }
@@ -226,7 +232,8 @@ static struct outcome one_call(const struct call *c, uint64_t *paused) {
     const char *label = NULL;
     int fd = c->s->open(c->state, c->path, c->flags, &label);
     if (fd < 0) {
-        error_label(o.label, errno, label);
+        o.label = label;
+        o.err = label == NULL ? errno : 0;
         return o;
     }
     o.ok = true;

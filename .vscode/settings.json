@@ -1,0 +1,5 @@
+{
+  // The Rust driver's crate isn't at the top of the repository, so
+  // rust-analyzer needs to be told where it is.
+  "rust-analyzer.linkedProjects": ["strategies/rust/Cargo.toml"]
+}

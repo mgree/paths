@@ -6,3 +6,8 @@ build = ["make", "-C", "strategies/c"]
 command = ["strategies/c/build/driver"]              # optimized, for timing
 check_command = ["strategies/c/build/driver-check"]  # sanitizers on, for correctness
 platforms = ["linux"]
+
+[rust]
+build = ["cargo", "build", "--release", "--quiet", "--manifest-path", "strategies/rust/Cargo.toml"]
+command = ["strategies/rust/target/release/driver"]  # serves correctness runs too
+platforms = ["linux"]
