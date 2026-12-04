@@ -65,7 +65,11 @@ class Realpath(Strategy):
 
 class Resolve(Strategy):
     """resolve: realpath's pathlib form. It resolves (Path(root) / path) with
-    Path.resolve, checks Path.is_relative_to the resolved root, and opens it."""
+    Path.resolve, checks Path.is_relative_to the resolved root, and opens it.
+
+    Before Python 3.13, Path.resolve turns the kernel's ELOOP into a
+    RuntimeError raised from the OSError, so the strategy raises that OSError
+    again, as later versions do."""
 
     name, semantics = "resolve", "beneath"
 
@@ -73,7 +77,12 @@ class Resolve(Strategy):
         self.root = Path(root).resolve()
 
     def open(self, path: str, op: Op) -> IO[bytes]:
-        resolved = (self.root / path).resolve()
+        try:
+            resolved = (self.root / path).resolve()
+        except RuntimeError as e:
+            if isinstance(e.__context__, OSError):
+                raise e.__context__ from None
+            raise
         if not resolved.is_relative_to(self.root):
             raise Refused("escape")
         return resolved.open(op.mode)
