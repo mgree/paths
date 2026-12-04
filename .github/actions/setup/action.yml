@@ -1,0 +1,68 @@
+name: Set up
+description: >
+  Basic setup for CI jobs that engage with drivers or run the correctness suite.
+  Sets up Python, Go, and system packages.
+  Configures the kernel (mount fixtures, older ASan compatibility).
+
+inputs:
+  python-version:
+    description: The Python version to install.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # The pip cache keeps downloaded packages between runs; pyproject.toml
+    # lists the dev tools, so a change to it starts a new cache.
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+        cache: pip
+        cache-dependency-path: pyproject.toml
+
+    # Valgrind is for the tests (which check it catches a leaked descriptor)
+    # and the valgrind suite, and strace for the system-call counts. The
+    # runner image already has gcc and clang. Its package lists can be old
+    # enough that a package has since left the mirror, so the install updates
+    # them and tries again only when it fails.
+    - name: Install system packages
+      shell: bash
+      run: |
+        sudo apt-get install -y valgrind strace ||
+          { sudo apt-get update && sudo apt-get install -y valgrind strace; }
+
+    # Ubuntu's AppArmor default lets unprivileged processes create user
+    # namespaces but not mount in them; the mount fixtures need both. The
+    # sanitizer build crashes at startup when the kernel randomizes memory
+    # more than this GCC's AddressSanitizer expects.
+    - name: Configure the kernel
+      shell: bash
+      run: |
+        uname -a
+        nproc
+        if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        fi
+        sudo sysctl -w vm.mmap_rnd_bits=28
+
+    # pyproject.toml points pyright at .venv, so CI uses one too.
+    - name: Install dev tools
+      shell: bash
+      run: |
+        python -m venv .venv
+        .venv/bin/pip install --upgrade pip
+        .venv/bin/pip install --group dev
+
+    - name: Check that mounts work
+      shell: bash
+      run: .venv/bin/python -c "from treegen import ns; r = ns.why_no_mounts(); assert r is None, r"
+
+    # The runner image's Go can be older than the one go.mod names, so this
+    # installs that one, and caches downloaded modules keyed on go.sum. The
+    # image comes with a stable Rust toolchain, rustfmt and clippy.
+    - name: Set up Go
+      uses: actions/setup-go@v7
+      with:
+        go-version-file: strategies/go/go.mod
+        cache-dependency-path: strategies/go/go.sum

@@ -10,12 +10,14 @@ from __future__ import annotations
 import errno
 import os
 import re
+import signal
 import subprocess
 import sys
 import tomllib
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
+from time import monotonic
 from typing import cast
 
 from treegen.spec import SEMANTICS, Op, Semantics
@@ -271,27 +273,112 @@ def list_strategies(
     return parse_list(r.stdout)
 
 
+# The failure for a driver that waits in open(2) for a FIFO's other end. With
+# no other end coming, the wait would last forever.
+FIFO_BLOCKED = "blocked opening a FIFO"
+
+# What /proc/<pid>/task/<tid>/wchan names for a thread in that wait. The kernel
+# waits in wait_for_partner, called from fifo_open, which shows if the compiler
+# put one inside the other.
+FIFO_WAITS = {"wait_for_partner", "fifo_open"}
+
+# How often, in seconds, the client looks for that wait.
+FIFO_POLL = 0.02
+
+
+def _children(pid: int | str) -> list[int]:
+    """Return the children of every thread of pid, as /proc numbers them."""
+    found = []
+    for task in Path(f"/proc/{pid}/task").glob("*"):
+        try:
+            found += map(int, (task / "children").read_text().split())
+        except OSError:  # the thread has exited
+            pass
+    return found
+
+
+def _proc_pid(pid: int) -> int | None:
+    """Return the number /proc gives our child pid, or None if it has gone. In
+    a fixture with mounts, the runner runs in a PID namespace of its own, so
+    pid is that namespace's number for the child, while /proc is the host's.
+    The last field of NSpid is the child's number in its own namespace."""
+    for child in _children("self"):
+        try:
+            status = Path(f"/proc/{child}/status").read_text()
+        except OSError:
+            continue
+        nspid = next((line for line in status.splitlines() if line.startswith("NSpid:")), "")
+        if nspid.split()[-1:] == [str(pid)]:
+            return child
+    return None
+
+
+def _waiting_on_fifo(pid: int) -> bool:
+    """Whether any thread of pid, or of its descendants, waits in open(2) for
+    a FIFO's other end."""
+    todo = [pid]
+    while todo:
+        p = todo.pop()
+        for task in Path(f"/proc/{p}/task").glob("*"):
+            try:
+                if (task / "wchan").read_text() in FIFO_WAITS:
+                    return True
+                todo += map(int, (task / "children").read_text().split())
+            except OSError:  # the thread has exited
+                pass
+    return False
+
+
 def invoke(
-    command: tuple[str, ...], mode: str, args: list[str], *, cwd: Path, timeout: timedelta
+    command: tuple[str, ...],
+    mode: str,
+    args: list[str],
+    *,
+    cwd: Path,
+    timeout: timedelta,
+    watch_fifos: bool = False,
 ) -> Run:
-    """Run one driver command. Failures and crashes return Run(failure=...)."""
+    """Run one driver command. Failures and crashes return Run(failure=...).
+
+    With watch_fifos, the client looks in /proc every FIFO_POLL seconds for a
+    thread of the driver that waits to open a FIFO, and stops the driver as
+    soon as one does, instead of waiting for the timeout."""
+    deadline = monotonic() + timeout.total_seconds()
+    with subprocess.Popen(
+        [*absolute(command), mode, *args],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=cwd,
+        # In a process group of its own, so that stopping the driver stops
+        # anything it started, which would otherwise hold its output open.
+        start_new_session=True,
+    ) as p:
+        proc_pid = None
+        while True:
+            left = max(deadline - monotonic(), 0)
+            try:
+                out, err = p.communicate(timeout=min(left, FIFO_POLL) if watch_fifos else left)
+                break
+            except subprocess.TimeoutExpired:
+                failure = None
+                if monotonic() >= deadline:
+                    failure = "timeout"
+                elif watch_fifos:
+                    proc_pid = proc_pid or _proc_pid(p.pid)
+                    if proc_pid is not None and _waiting_on_fifo(proc_pid):
+                        failure = FIFO_BLOCKED
+                if failure:
+                    os.killpg(p.pid, signal.SIGKILL)
+                    _, err = p.communicate()
+                    return Run(failure=failure, stderr=_text(err))
+    stderr = _text(err)
+    if p.returncode < 0:
+        return Run(failure=f"signal {-p.returncode}", stderr=stderr)
+    if p.returncode != 0:
+        return Run(failure=f"exit status {p.returncode}", stderr=stderr)
     try:
-        r = subprocess.run(
-            [*absolute(command), mode, *args],
-            capture_output=True,
-            cwd=cwd,
-            timeout=timeout.total_seconds(),
-            stdin=subprocess.DEVNULL,
-        )
-    except subprocess.TimeoutExpired as e:
-        return Run(failure="timeout", stderr=_text(e.stderr))
-    stderr = _text(r.stderr)
-    if r.returncode < 0:
-        return Run(failure=f"signal {-r.returncode}", stderr=stderr)
-    if r.returncode != 0:
-        return Run(failure=f"exit status {r.returncode}", stderr=stderr)
-    try:
-        run = parse_run(_text(r.stdout), mode)
+        run = parse_run(_text(out), mode)
     except ProtocolError as e:
         return Run(failure=f"bad output: {e}", stderr=stderr)
     return replace(run, stderr=stderr)
@@ -306,8 +393,10 @@ def once(
     *,
     cwd: Path,
     timeout: timedelta,
+    watch_fifos: bool = False,
 ) -> Run:
-    return invoke(command, "once", [strategy, op, root, path], cwd=cwd, timeout=timeout)
+    args = [strategy, op, root, path]
+    return invoke(command, "once", args, cwd=cwd, timeout=timeout, watch_fifos=watch_fifos)
 
 
 def race(
@@ -320,9 +409,10 @@ def race(
     *,
     cwd: Path,
     timeout: timedelta,
+    watch_fifos: bool = False,
 ) -> Run:
     args = [f"{length.total_seconds():g}", strategy, op, root, path]
-    return invoke(command, "race", args, cwd=cwd, timeout=timeout)
+    return invoke(command, "race", args, cwd=cwd, timeout=timeout, watch_fifos=watch_fifos)
 
 
 def time(

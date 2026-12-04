@@ -5,6 +5,7 @@ judging rules."""
 import functools
 import warnings
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from protocol import client
@@ -233,6 +234,39 @@ def attempt(
 def test_a_driver_failure_is_never_a_refusal(failure):
     verdict, reason = check.judge(REFUSE, "beneath", attempt(failure=failure, label=None))
     assert verdict.status == "fail" and failure.partition(":")[0] in reason
+
+
+def test_blocking_on_a_fifo_is_a_finding_about_the_strategy():
+    a = attempt(failure=client.FIFO_BLOCKED, label=None)
+    verdict, _ = check.judge(REFUSE, "beneath", a)
+    r = check.Result("t", "h", "c", "s", "beneath", check.RootShape.PLAIN, "read", verdict, "", a)
+    assert verdict == check.Verdict.BLOCKED and check.driver_failures([r]) == []
+
+
+def sleeping_task(seconds: float, timeout: float, base: Path) -> check.Task:
+    """A task for REFUSE whose driver sleeps, then refuses."""
+    script = 'sleep "$0"; printf "OUTCOME 1 error escape\\nTIME 5\\n"'
+    return check.Task(
+        REFUSE,
+        "sh",
+        ("sh", "-c", script, str(seconds)),
+        "s",
+        "beneath",
+        check.RootShape.PLAIN,
+        str(base),
+        timedelta(seconds=timeout),
+        timedelta(seconds=0),
+    )
+
+
+def test_a_timeout_is_run_again_and_counts_only_if_it_times_out_again(tmp_path):
+    slow = sleeping_task(1, timeout=0.3, base=tmp_path)
+    [r] = check.run_all([slow], jobs=1, retry_timeout=timedelta(seconds=30))
+    assert r.retried and r.verdict == check.Verdict.PASSED
+    stuck = sleeping_task(60, timeout=0.3, base=tmp_path)
+    [r] = check.run_all([stuck], jobs=1, retry_timeout=timedelta(seconds=0.5))
+    assert r.retried and r.verdict == check.Verdict.TIMED_OUT
+    assert check.driver_failures([r]) == [r]
 
 
 def test_any_change_outside_fails_even_a_matching_outcome():

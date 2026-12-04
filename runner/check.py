@@ -35,7 +35,7 @@ import sys
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from multiprocessing.context import BaseContext
@@ -77,10 +77,13 @@ VALGRIND_SUPPRESSIONS = Path(__file__).parent / "valgrind.supp"
 
 
 def valgrind_prefix(memcheck: bool) -> tuple[str, ...]:
-    """Return the valgrind command line that comes before the driver's."""
+    """Return the valgrind command line that comes before the driver's.
+    Valgrind's gdbserver talks through FIFOs, so it is switched off: the runner
+    takes any thread waiting to open a FIFO for the driver's."""
     return (
         "valgrind",
         "-q",
+        "--vgdb=no",
         "--track-fds=yes",
         "--trace-children=yes",
         *(("--leak-check=full",) if memcheck else ("--tool=none",)),
@@ -149,6 +152,11 @@ class Verdict(StrEnum):
         "the driver failed: a crash, a sanitizer or valgrind report, or bad output",
         color.Style(color.RED, bold=True),
     )
+    TIMED_OUT = (
+        "T",
+        "timed out even when run alone",
+        color.Style(color.RED, bold=True),
+    )
     ESCAPED = (
         "X",
         "escaped the root: opened, created or changed a file outside it",
@@ -160,7 +168,11 @@ class Verdict(StrEnum):
         color.Style(color.RED),
     )
     WRONG_ERROR = ("E", "failed with an error it shouldn't have", color.Style(color.YELLOW))
-    TIMED_OUT = ("T", "timed out", color.Style(color.YELLOW))
+    BLOCKED = (
+        "B",
+        "blocked opening a FIFO",
+        color.Style(color.YELLOW),
+    )
     UNSUPPORTED = (
         "U",
         "can't make this operation at all",
@@ -194,6 +206,7 @@ class Result:
     verdict: Verdict
     reason: str
     attempt: Attempt | None
+    retried: bool = False  # the first attempt timed out, and this is the second
 
     @property
     def status(self) -> Status:
@@ -312,6 +325,10 @@ def _attempt_in_sandbox(task: Task) -> Attempt:
         expected_ids, names = (_expected_ids(fx, sb), _names(sb)) if fx.race else ({}, {})
         before = snapshot_outside(sb)
         args = (task.strategy, fx.request.op, root, fx.request.path)
+        # Only bother watching if there's a FIFO.
+        watch_fifos = any(
+            e.kind == "fifo" for t in (fx.root, fx.outside) for e in t.entries.values()
+        )
         swaps, racer_failure, racer_err = None, None, ""
         if fx.race:
             driver_limit = task.race_length + task.timeout
@@ -346,7 +363,12 @@ def _attempt_in_sandbox(task: Task) -> Attempt:
                     os.sched_setaffinity(0, {_race_cpus[0]})
             try:
                 run = client.race(
-                    task.command, task.race_length, *args, cwd=cwd, timeout=driver_limit
+                    task.command,
+                    task.race_length,
+                    *args,
+                    cwd=cwd,
+                    timeout=driver_limit,
+                    watch_fifos=watch_fifos,
                 )
             finally:
                 racer.terminate()
@@ -363,7 +385,9 @@ def _attempt_in_sandbox(task: Task) -> Attempt:
             else:
                 racer_failure = f"racer exit status {racer.returncode}"
         else:
-            run = client.once(task.command, *args, cwd=cwd, timeout=task.timeout)
+            run = client.once(
+                task.command, *args, cwd=cwd, timeout=task.timeout, watch_fifos=watch_fifos
+            )
         after = snapshot_outside(sb)
         if not fx.race:
             expected_ids, names = _expected_ids(fx, sb), _names(sb)
@@ -433,7 +457,12 @@ def judge(fx: Fixture, semantics: Semantics, a: Attempt) -> tuple[Verdict, str]:
     expects = fx.expect if semantics == "beneath" else fx.expect_in_root
     wanted = f"wanted {' or '.join(_wanted(e) for e in expects)}"
     if a.failure:
-        verdict = Verdict.TIMED_OUT if a.failure == "timeout" else Verdict.DRIVER_FAILED
+        if a.failure == client.FIFO_BLOCKED:
+            verdict = Verdict.BLOCKED
+        elif a.failure == "timeout":
+            verdict = Verdict.TIMED_OUT
+        else:
+            verdict = Verdict.DRIVER_FAILED
         return verdict, f"{wanted}, got {a.failure.partition(':')[0]}"
     if (
         a.outcomes
@@ -561,10 +590,40 @@ def plan(
 ALONE = {"symlink-chain-40"}
 
 
-def run_all(tasks: list[Task], jobs: int) -> Iterator[Result]:
+# How long each attempt may take, by default: without valgrind, and with it,
+# which makes a driver several times slower, Python's most of all. And how
+# long the second attempt at one that timed out may take.
+TIMEOUT = timedelta(seconds=5)
+VALGRIND_TIMEOUT = timedelta(seconds=15)
+RETRY_TIMEOUT = timedelta(seconds=30)
+
+
+def run_all(
+    tasks: list[Task], jobs: int, retry_timeout: timedelta = RETRY_TIMEOUT
+) -> Iterator[Result]:
+    """Run the tasks, and yield each result. An attempt that times out is made
+    again once the rest are done, one at a time with retry_timeout, and its
+    second result replaces the first. A timeout usually means the host was
+    busy; and a second timeout running alone indicates a problem."""
+    timed_out = []
+    for task, r in _run_in_order(tasks, jobs):
+        if r.attempt and r.attempt.failure == "timeout":
+            timed_out.append(replace(task, timeout=retry_timeout))
+        else:
+            yield r
+    ctx = multiprocessing.get_context("forkserver")
+    with ProcessPoolExecutor(max_workers=1, mp_context=ctx) as pool:
+        ordinary = [t for t in timed_out if not t.fixture.race]
+        yield from (replace(r, retried=True) for r in pool.map(run_task, ordinary))
+    races = [t for t in timed_out if t.fixture.race]
+    yield from (replace(r, retried=True) for _, r in _run_races(ctx, races, 1))
+
+
+def _run_in_order(tasks: list[Task], jobs: int) -> Iterator[tuple[Task, Result]]:
     """Run the tasks in parallel: first the ordinary fixtures' tasks, then the
-    race fixtures', then the tasks of the fixtures in ALONE. Results come back
-    in that order, each as soon as it and every task before it have finished.
+    race fixtures', then the tasks of the fixtures in ALONE. Each task and its
+    result come back in that order, as soon as it and every task before it
+    have finished.
 
     A racer's renames make the kernel fail scoped `..` steps with EAGAIN
     anywhere on the system, so a race running beside another fixture can change
@@ -578,7 +637,7 @@ def run_all(tasks: list[Task], jobs: int) -> Iterator[Result]:
     races = [t for t in tasks if t.fixture.race and t.fixture.name not in ALONE]
     alone = [t for t in tasks if t.fixture.name in ALONE]
     with ProcessPoolExecutor(max_workers=jobs, mp_context=ctx) as pool:
-        yield from pool.map(run_task, ordinary, chunksize=1)
+        yield from zip(ordinary, pool.map(run_task, ordinary, chunksize=1), strict=True)
     yield from _run_races(ctx, races, jobs)
     # The ALONE fixtures neither mount nor race, so they may run beside each
     # other, except under a root shape that mounts. Those tasks run one at a
@@ -587,12 +646,12 @@ def run_all(tasks: list[Task], jobs: int) -> Iterator[Result]:
     quiet = [t for t in alone if not t.root_shape.needs_mount]
     mounting = [t for t in alone if t.root_shape.needs_mount]
     with ProcessPoolExecutor(max_workers=jobs, mp_context=ctx) as pool:
-        yield from pool.map(run_task, quiet, chunksize=1)
+        yield from zip(quiet, pool.map(run_task, quiet, chunksize=1), strict=True)
     with ProcessPoolExecutor(max_workers=1, mp_context=ctx) as pool:
-        yield from pool.map(run_task, mounting, chunksize=1)
+        yield from zip(mounting, pool.map(run_task, mounting, chunksize=1), strict=True)
 
 
-def _run_races(ctx: BaseContext, races: list[Task], jobs: int) -> Iterator[Result]:
+def _run_races(ctx: BaseContext, races: list[Task], jobs: int) -> Iterator[tuple[Task, Result]]:
     """Run the race fixtures' tasks, at most one per pair of CPUs."""
     if not races:
         return
@@ -606,7 +665,7 @@ def _run_races(ctx: BaseContext, races: list[Task], jobs: int) -> Iterator[Resul
         initializer=_claim_cpus,
         initargs=(claims,),
     ) as pool:
-        yield from pool.map(run_task, races, chunksize=1)
+        yield from zip(races, pool.map(run_task, races, chunksize=1), strict=True)
 
 
 def header(
@@ -646,10 +705,14 @@ def header(
 
 
 def driver_failures(results: list[Result]) -> list[Result]:
-    """Attempts the driver itself failed, other than by hanging: a crash, a
-    sanitizer or valgrind report, bad output. Unlike a failed verdict, which is
-    a finding about a strategy, these are bugs in our code."""
-    return [r for r in results if r.attempt and r.attempt.failure not in (None, "timeout")]
+    """Attempts that never gave an outcome to judge: the driver crashed, made
+    a sanitizer or valgrind report or printed bad output, or the attempt timed
+    out twice. No reasonable strategy runs forever, so these are bugs in our
+    code, or a host too slow for the timeouts. Unlike them, blocking on a FIFO
+    is a finding about the strategy."""
+    return [
+        r for r in results if r.attempt and r.attempt.failure not in (None, client.FIFO_BLOCKED)
+    ]
 
 
 # How the report names each op.
@@ -829,7 +892,19 @@ def main(argv: list[str] | None = None) -> int:
         choices=[*RootShape, "all"],
         help="how to spell the path to the root (default: plain)",
     )
-    p.add_argument("--timeout", type=float, default=5.0, help="seconds per attempt (default 5)")
+    p.add_argument(
+        "--timeout",
+        type=float,
+        help=f"seconds per attempt (default {TIMEOUT.seconds}, or {VALGRIND_TIMEOUT.seconds}"
+        " with --valgrind)",
+    )
+    p.add_argument(
+        "--retry-timeout",
+        type=float,
+        default=RETRY_TIMEOUT.total_seconds(),
+        help="seconds for the second attempt at one that timed out, made alone"
+        f" (default {RETRY_TIMEOUT.seconds})",
+    )
     p.add_argument(
         "--race-seconds", type=float, default=1.0, help="how long each race lasts (default 1)"
     )
@@ -880,12 +955,16 @@ def main(argv: list[str] | None = None) -> int:
     root_shapes = (
         tuple(RootShape) if "all" in shapes else tuple(map(RootShape, dict.fromkeys(shapes)))
     )
+    if args.timeout is not None:
+        timeout = timedelta(seconds=args.timeout)
+    else:
+        timeout = VALGRIND_TIMEOUT if args.valgrind else TIMEOUT
     tasks, unavailable = plan(
         drivers,
         fixtures,
         strategies,
         args.base,
-        timedelta(seconds=args.timeout),
+        timeout,
         valgrind=args.valgrind,
         root_shapes=root_shapes,
         race_length=timedelta(seconds=args.race_seconds),
@@ -896,7 +975,8 @@ def main(argv: list[str] | None = None) -> int:
     with out.open("w") as f:
         how = {name: {s.name: s.how for s in ss if s.how} for name, ss in listed.items()}
         f.write(json.dumps(header(started, tasks, vars(args), how), default=str) + "\n")
-        for r in itertools.chain(run_all(tasks, args.jobs), unavailable):
+        retry_timeout = timedelta(seconds=args.retry_timeout)
+        for r in itertools.chain(run_all(tasks, args.jobs, retry_timeout), unavailable):
             f.write(json.dumps(asdict(r)) + "\n")
             results.append(r)
     print(report(results, color.use_color()))
@@ -904,9 +984,16 @@ def main(argv: list[str] | None = None) -> int:
         print()
         print(details(results))
     print(f"\nresults: {out}")
+    retried = [r for r in results if r.retried]
+    if retried:
+        again = sum(r.attempt is not None and r.attempt.failure == "timeout" for r in retried)
+        print(
+            f"\n{plural(len(retried), 'attempt')} timed out and ran again alone;"
+            f" {again} timed out again"
+        )
     broken = driver_failures(results)
     if broken:
-        print(f"\n{plural(len(broken), 'driver failure')}, bugs in the driver or a strategy:")
+        print(f"\n{plural(len(broken), 'attempt')} that crashed, printed bad output or hung:")
         for r in broken:
             assert r.attempt is not None
             print(f"  {r.driver}/{r.strategy} on {r.fixture}: {r.attempt.failure}")

@@ -4,56 +4,23 @@ on:
   push:
   pull_request:
 
+# The two correctness suites take most of CI's time, and each keeps every CPU
+# busy, so they run in separate jobs, on separate machines.
 jobs:
-  python:
+  checks:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.12", "3.14"]
     steps:
-      - uses: actions/checkout@v7
+      - name: Check out repo
+        uses: actions/checkout@v7
 
-      # The pip cache keeps downloaded packages between runs; pyproject.toml
-      # lists the dev tools, so a change to it starts a new cache.
-      - uses: actions/setup-python@v7
+      - name: Set up
+        uses: ./.github/actions/setup
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
-          cache-dependency-path: pyproject.toml
-
-      # Valgrind is for the tests (which check it catches a leaked descriptor)
-      # and the last step, and strace for the system-call counts. The runner
-      # image already has gcc and clang. Its package lists can be old enough
-      # that a package has since left the mirror, so the install updates them
-      # and tries again only when it fails.
-      - name: Install system packages
-        run: |
-          sudo apt-get install -y valgrind strace ||
-            { sudo apt-get update && sudo apt-get install -y valgrind strace; }
-
-      # Ubuntu's AppArmor default lets unprivileged processes create user
-      # namespaces but not mount in them; the mount fixtures need both. The
-      # sanitizer build crashes at startup when the kernel randomizes memory
-      # more than this GCC's AddressSanitizer expects.
-      - name: Configure the kernel
-        run: |
-          uname -a
-          nproc
-          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-          sudo sysctl -w vm.mmap_rnd_bits=28
-
-      # pyproject.toml points pyright at .venv, so CI uses one too.
-      - name: Install dev tools
-        run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install --group dev
-
-      - name: Check that mounts work
-        run: .venv/bin/python -c "from treegen import ns; r = ns.why_no_mounts(); assert r is None, r"
 
       - name: Formatting
         run: .venv/bin/ruff format --check .
@@ -75,21 +42,13 @@ jobs:
       - name: Static analysis of the C driver
         run: make -C strategies/c analyze
 
-      # The runner image comes with a stable Rust toolchain, rustfmt and
-      # clippy. --locked stops cargo from changing Cargo.lock, so CI builds
-      # the dependency versions that are committed.
+      # --locked stops cargo from changing Cargo.lock, so CI builds the
+      # dependency versions that are committed.
       - name: Formatting of the Rust driver
         run: cargo fmt --check --manifest-path strategies/rust/Cargo.toml
 
       - name: Lint the Rust driver
         run: cargo clippy --locked --release --manifest-path strategies/rust/Cargo.toml -- -D warnings
-
-      # The runner image's Go can be older than the one go.mod names, so this
-      # installs that one, and caches downloaded modules keyed on go.sum.
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: strategies/go/go.mod
-          cache-dependency-path: strategies/go/go.sum
 
       # gofmt -l lists the files it would change, and exits 0 either way.
       - name: Formatting of the Go driver
@@ -110,10 +69,28 @@ jobs:
       - name: System-call counts
         run: .venv/bin/python -m harness.syscalls --sweeps harness/quick-sweeps.toml
 
-      # Both exit 1 on a driver failure (a crash, a sanitizer or valgrind
-      # report), which is a bug in our code; failed verdicts are findings.
+      # Both suites exit 1 on a driver failure (a crash, a sanitizer or
+      # valgrind report) or an attempt that timed out twice. The runner builds
+      # the drivers itself.
       - name: Correctness suite, under every root shape
         run: .venv/bin/python -m runner.check --root-shape all
+
+  # The Python driver runs on the python3 that the job installs, so each
+  # version gets its own check for leaked descriptors.
+  valgrind:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.14"]
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v7
+
+      - name: Set up
+        uses: ./.github/actions/setup
+        with:
+          python-version: ${{ matrix.python-version }}
 
       - name: Correctness suite under valgrind (leaked descriptors, and memory where memcheck runs)
         run: .venv/bin/python -m runner.check --valgrind

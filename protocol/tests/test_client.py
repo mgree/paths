@@ -4,10 +4,13 @@ follow the protocol."""
 
 import errno
 import os
+import time
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from protocol import client
+from treegen import ns
 from treegen.build import Sandbox
 
 
@@ -136,6 +139,41 @@ def test_a_hang_is_a_timeout(tmp_path):
             timeout=timedelta(seconds=0.5),
         )
     assert run.failure == "timeout"
+
+
+def watched_fifo_hang(tmp_path: Path) -> tuple[client.Run, float]:
+    """string-concat's hang on a FIFO with no writer, run with watch_fifos and
+    a timeout far longer than the hang should take to notice. Returns the run,
+    and how long it took in seconds."""
+    c = next(d for d in client.load_drivers() if d.name == "c")
+    with Sandbox(tmp_path) as sb:
+        os.mkfifo(sb.root / "p")
+        start = time.monotonic()
+        run = client.once(
+            c.check_command,
+            "string-concat",
+            "read",
+            str(sb.root),
+            "p",
+            cwd=tmp_path,
+            timeout=timedelta(seconds=30),
+            watch_fifos=True,
+        )
+        return run, time.monotonic() - start
+
+
+@pytest.mark.parametrize("in_namespace", [False, True], ids=["host", "namespace"])
+def test_watching_reports_a_fifo_hang_long_before_the_timeout(tmp_path, in_namespace):
+    """In a fixture's namespace, the driver's PID differs from the one /proc
+    shows, so the namespace case checks that the client finds it there too."""
+    client.build(next(d for d in client.load_drivers() if d.name == "c"))
+    if in_namespace:
+        if not ns.mounts_available():
+            pytest.skip(ns.why_no_mounts() or "")
+        run, took = ns.run_in_namespace(watched_fifo_hang, tmp_path)
+    else:
+        run, took = watched_fifo_hang(tmp_path)
+    assert run.failure == client.FIFO_BLOCKED and took < 5
 
 
 def test_failed_build_reports_what_it_printed():
