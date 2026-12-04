@@ -26,3 +26,10 @@ platforms = ["linux"]
 [go.valgrind]
 command = ["strategies/go/build/driver-valgrind"]  # built with -tags=valgrind
 memcheck = false  # memcheck reports errors in the Go runtime on every run
+
+[python]
+command = ["strategies/python/driver.py"]  # runs the python3 on PATH; serves correctness runs too
+platforms = ["linux"]  # the walk needs O_PATH
+
+[python.valgrind]
+memcheck = false  # descriptors only: CPython's allocator needs suppressions under memcheck

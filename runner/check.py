@@ -82,6 +82,7 @@ def valgrind_prefix(memcheck: bool) -> tuple[str, ...]:
         "valgrind",
         "-q",
         "--track-fds=yes",
+        "--trace-children=yes",
         *(("--leak-check=full",) if memcheck else ("--tool=none",)),
         f"--error-exitcode={VALGRIND_ERROR_EXITCODE}",
         f"--suppressions={VALGRIND_SUPPRESSIONS}",

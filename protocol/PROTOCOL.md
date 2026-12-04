@@ -37,7 +37,7 @@ Arguments:
   + `newfile`: `O_WRONLY|O_CREAT|O_EXCL`.
   + `write`: `O_WRONLY|O_CREAT|O_TRUNC`.
 
-  Created files get mode `0644` exactly: drivers clear their umask.
+  Created files should get mode `0644` exactly.
   `race` and `time` do not take `newfile`, whose second call would fail with
   `EEXIST`.
 - `<root>` is the absolute path of the root. It need not be canonical: it may
