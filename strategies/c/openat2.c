@@ -109,6 +109,18 @@ static void release(void *state) {
     free(st);
 }
 
+// The openat2 resolve flag that gives the semantics. The switch has no
+// default, so a new semantics without a case here fails the build.
+static __u64 resolve_flag(enum semantics semantics) {
+    switch (semantics) {
+    case BENEATH:
+        return RESOLVE_BENEATH;
+    case IN_ROOT:
+        return RESOLVE_IN_ROOT;
+    }
+    abort(); // not a value of the enum
+}
+
 static int open_openat2(void *state, const char *path, int flags, const char **label) {
     struct openat2_state *st = state;
     if (st->fallback && strlen(path) >= PATH_MAX) {
@@ -118,8 +130,7 @@ static int open_openat2(void *state, const char *path, int flags, const char **l
     struct open_how how = {
         .flags = st->regular ? base | OPENAT2_REGULAR : base | O_NONBLOCK | O_NOCTTY,
         .mode = (flags & O_CREAT) ? OPEN_MODE : 0, // rejects non-zero mode without O_CREAT
-        .resolve = (st->root.semantics == IN_ROOT ? RESOLVE_IN_ROOT : RESOLVE_BENEATH)
-                   | RESOLVE_NO_MAGICLINKS,
+        .resolve = resolve_flag(st->root.semantics) | RESOLVE_NO_MAGICLINKS,
     };
     long fd;
     int tries = 0;

@@ -55,6 +55,21 @@ static void release(void *state) {
     free(root);
 }
 
+// Whether the walk may step above the root: `..` at the root, or an absolute
+// request or link. Under beneath semantics it may not, and the request is
+// refused; under in-root semantics the walk stays at the root, as
+// RESOLVE_IN_ROOT does. The switch has no default, so a new semantics without
+// a case here fails the build (-Wswitch, in -Wall, with -Werror).
+static bool may_leave_root(enum semantics semantics) {
+    switch (semantics) {
+    case BENEATH:
+        return false;
+    case IN_ROOT:
+        return true;
+    }
+    abort(); // not a value of the enum
+}
+
 // The directories walked so far; dirs[0] is the root, which we do not own.
 struct stack {
     int *dirs;
@@ -124,7 +139,7 @@ int walk_open(void *state, const char *path, int flags, const char **label) {
     // we parse manually, not with strtok_r, to handle empty components and trailing slashes
     for (;;) {
         if (segment_start && t.rest[t.pos] == '/') {
-            if (root->semantics == BENEATH) {
+            if (!may_leave_root(root->semantics)) {
                 *label = LABEL_ESCAPE;
                 goto out;
             }
@@ -147,7 +162,7 @@ int walk_open(void *state, const char *path, int flags, const char **label) {
         if (strcmp(name, "..") == 0) {
             if (s.n > 1) {
                 pop_to(&s, s.n - 1);
-            } else if (root->semantics == BENEATH) {
+            } else if (!may_leave_root(root->semantics)) {
                 *label = LABEL_ESCAPE;
                 goto out;
             }

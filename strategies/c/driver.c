@@ -413,17 +413,28 @@ static void run_time(const struct call *c, struct requests *r, double warmup, ui
     free_outcomes(&os);
 }
 
+// The semantics' name, as `list` gives it. The switch has no default, so a new
+// semantics without a case here fails the build.
+static const char *semantics_name(enum semantics semantics) {
+    switch (semantics) {
+    case BENEATH:
+        return "beneath";
+    case IN_ROOT:
+        return "in_root";
+    }
+    abort(); // not a value of the enum
+}
+
 static void list_strategies(void) {
-    static const char *const semantics[] = {[BENEATH] = "beneath", [IN_ROOT] = "in_root"};
     for (const struct strategy *const *s = strategies; *s != NULL; s++) {
         const char *why = (*s)->unavailable ? (*s)->unavailable() : NULL;
         const char *how = (*s)->how ? (*s)->how() : NULL;
         if (why == NULL && how == NULL) {
-            printf("STRATEGY %s %s\n", (*s)->name, semantics[(*s)->semantics]);
+            printf("STRATEGY %s %s\n", (*s)->name, semantics_name((*s)->semantics));
         } else if (why == NULL) {
-            printf("STRATEGY %s %s %s\n", (*s)->name, semantics[(*s)->semantics], how);
+            printf("STRATEGY %s %s %s\n", (*s)->name, semantics_name((*s)->semantics), how);
         } else {
-            printf("UNAVAILABLE %s %s %s\n", (*s)->name, semantics[(*s)->semantics], why);
+            printf("UNAVAILABLE %s %s %s\n", (*s)->name, semantics_name((*s)->semantics), why);
         }
     }
 }
