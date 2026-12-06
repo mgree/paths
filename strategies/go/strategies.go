@@ -33,6 +33,8 @@ var strategies = []strategy{
 	{"os-root", "beneath", newOSRoot},
 	{"dir-fs", "beneath", newDirFS},
 	{"root-fs", "beneath", newRootFS},
+	{"securejoin", "in_root", newSecureJoin},
+	{"pathrs-lite", "in_root", newPathrsLite},
 }
 
 func lookup(name string) (strategy, bool) {

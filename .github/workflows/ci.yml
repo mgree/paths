@@ -70,6 +70,17 @@ jobs:
       - name: Lint the Go driver
         run: go tool -C strategies/go staticcheck ./...
 
+      # Licences of the packages the Go driver compiles in, against an
+      # allowlist. filepath-securejoin is skipped because its pathrs-lite
+      # package is MPL-2.0, which we accept for that module alone; its
+      # SecureJoin is BSD-3-Clause. go.mod pins go-licenses with a tool
+      # directive.
+      - name: Check the Go driver's licences
+        run: >
+          go tool -C strategies/go go-licenses check .
+          --allowed_licenses=MIT,Apache-2.0,BSD-2-Clause,BSD-3-Clause
+          --ignore github.com/cyphar/filepath-securejoin
+
       - name: Tests
         run: .venv/bin/pytest -v
 

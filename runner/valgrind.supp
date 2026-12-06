@@ -1,6 +1,6 @@
 # Valgrind suppressions for the correctness runner's valgrind mode. Each one
 # matches the innermost frames of the call that opened a descriptor which a
-# language's runtime keeps open until the program exits.
+# language's runtime, or a library, keeps open until the program exits.
 
 # Go: the netpoller's epoll descriptor and the eventfd that wakes it, opened
 # the first time the program opens a file.
@@ -19,4 +19,16 @@
    fun:internal/runtime/syscall/linux.Syscall6
    fun:internal/runtime/syscall/linux.Open
    fun:internal/runtime/cgroup.OpenCPU
+}
+
+# Go, filepath-securejoin's pathrs-lite: a handle on /proc, opened the first
+# time pathrs.Reopen needs it and kept for the life of the process. "..."
+# matches the os.OpenFile frames between, and whichever way getProcRoot
+# opened it.
+{
+   pathrs-lite-procfs-root
+   CoreError:FdNotClosed
+   fun:internal/runtime/syscall/linux.Syscall6
+   ...
+   fun:github.com/cyphar/filepath-securejoin/pathrs-lite/internal/procfs.getProcRoot
 }
