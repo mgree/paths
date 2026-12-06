@@ -50,6 +50,15 @@ jobs:
       - name: Lint the Rust driver
         run: cargo clippy --locked --release --manifest-path strategies/rust/Cargo.toml -- -D warnings
 
+      # Licences against deny.toml's allowlist, RustSec advisories, and where
+      # crates come from. A new advisory against a dependency fails this step
+      # without any change here.
+      - name: Check the Rust driver's dependencies
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: strategies/rust/Cargo.toml
+          arguments: --config strategies/rust/deny.toml
+
       # gofmt -l lists the files it would change, and exits 0 either way.
       - name: Formatting of the Go driver
         run: test -z "$(gofmt -l strategies/go | tee /dev/stderr)"

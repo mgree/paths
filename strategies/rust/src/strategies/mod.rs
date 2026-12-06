@@ -4,7 +4,9 @@
 //! then opens requests under it.
 
 mod canonicalize;
+mod cap_std;
 mod join;
+mod libpathrs;
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -18,7 +20,9 @@ use nix::errno::Errno;
 use crate::args::Run;
 use crate::modes;
 use canonicalize::Canonicalize;
+use cap_std::CapStd;
 use join::Join;
+use libpathrs::Libpathrs;
 
 /// The operation a call makes, as in the fixtures.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,13 +71,15 @@ pub enum Failure {
     Refused(Refusal),
 }
 
-/// A reason a strategy refuses a request itself, rather than the kernel
-/// refusing it. Each one is reported as a lowercase label, which keeps it
-/// apart from errno names.
+/// A reason a strategy, or the library it uses, refuses a request itself,
+/// rather than the kernel refusing it. Each one is reported as a lowercase
+/// label, which keeps it apart from errno names.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     /// The path would leave the root.
     Escape,
+    /// libpathrs saw something it couldn't make safe.
+    SafetyViolation,
 }
 
 impl fmt::Display for Refusal {
@@ -81,6 +87,7 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(match self {
             Refusal::Escape => "escape",
+            Refusal::SafetyViolation => "safety-violation",
         })
     }
 }
@@ -142,12 +149,13 @@ pub trait Strategy: Sized {
     fn open(&self, path: &Path, op: Op) -> Result<File, Failure>;
 }
 
-/// Which expectations judge a strategy. Every strategy so far refuses a path
-/// that would leave the root. libpathrs, when it arrives, resolves paths as if
-/// the root were `/`, and will add `InRoot`.
+/// Which expectations judge a strategy: `Beneath` refuses a path that would
+/// leave the root, as `RESOLVE_BENEATH` does, and `InRoot` resolves paths as
+/// if the root were `/`, as `RESOLVE_IN_ROOT` does.
 #[derive(Clone, Copy)]
 pub enum Semantics {
     Beneath,
+    InRoot,
 }
 
 impl fmt::Display for Semantics {
@@ -155,6 +163,7 @@ impl fmt::Display for Semantics {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(match self {
             Semantics::Beneath => "beneath",
+            Semantics::InRoot => "in_root",
         })
     }
 }
@@ -182,4 +191,6 @@ impl StrategyEntry {
 pub const STRATEGIES: &[StrategyEntry] = &[
     StrategyEntry::of::<Join>(),
     StrategyEntry::of::<Canonicalize>(),
+    StrategyEntry::of::<CapStd>(),
+    StrategyEntry::of::<Libpathrs>(),
 ];

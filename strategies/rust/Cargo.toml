@@ -16,8 +16,16 @@ name = "driver"
 path = "src/main.rs"
 
 [dependencies]
+# The Bytecode Alliance's capability-based std::fs, under Wasmtime's WASI.
+cap-std = "4.0.3"
 # For errno names, which the standard library doesn't have, and umask.
 nix = { version = "0.31", default-features = false, features = ["fs"] }
+# libpathrs, the Rust library behind its C API. It is MPL-2.0 OR
+# LGPL-3.0-or-later; we take it under MPL-2.0, whose copyleft covers only
+# pathrs's own files, so the driver's code stays MIT OR Apache-2.0. Anyone who
+# distributes a built driver must say where pathrs's source is. deny.toml
+# allows this licence for pathrs alone.
+pathrs = "0.2.7"
 
 [lints.rust]
 unsafe_code = "forbid"

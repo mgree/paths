@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# cargo-deny's checks on the Rust driver's dependencies, run in CI. A new
+# dependency whose licence isn't listed here fails CI, so adding one is a
+# decision someone makes, not something that slips in.
+
+[graph]
+# The driver runs on Linux only, so other platforms' crates in Cargo.lock
+# (windows-sys and the like) are never built and aren't checked.
+targets = ["x86_64-unknown-linux-gnu"]
+
+[licenses]
+# Permissive licences only. unicode-ident needs Unicode-3.0 as well as MIT or
+# Apache-2.0.
+allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
+exceptions = [
+    # pathrs (libpathrs) is MPL-2.0 OR LGPL-3.0-or-later; we take it under
+    # MPL-2.0, whose copyleft covers only pathrs's own files.
+    { crate = "pathrs", allow = ["MPL-2.0"] },
+]
+
+[licenses.private]
+# The driver itself, which is never published to crates.io.
+ignore = true
+
+[advisories]
+# Fail on any crate with a security advisory, or one marked unmaintained or
+# yanked, in the RustSec database.
+yanked = "deny"
+
+[bans]
+multiple-versions = "allow"
+
+[sources]
+# Crates come from crates.io only.
+unknown-registry = "deny"
+unknown-git = "deny"
