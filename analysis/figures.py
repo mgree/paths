@@ -1084,15 +1084,17 @@ CALLS_NUDGE = 7
 CALLS_KEY_OFFSET = 16
 
 
-def count_rows(records: list[dict]) -> dict[tuple[str, int, str], dict]:
-    """Return the counts in a session of harness.syscalls's depth sweep,
+def count_rows(records: list[dict], driver: str) -> dict[tuple[str, int, str], dict]:
+    """Return driver's counts in a session of harness.syscalls's depth sweep,
     leaving out its level past PATH_MAX, by target, depth and strategy: the
     system calls per call, in all and by name."""
     header = records[0]
     cells = [c for c in header["sweeps"]["depth"] if c["names"] is None]
     out = {}
     for r in records:
-        if r["kind"] != "count" or r["cell"] not in cells or r["failure"]:
+        if r["kind"] != "count" or r["driver"] != driver:
+            continue
+        if r["cell"] not in cells or r["failure"]:
             continue
         n = r["requests"]
         by_name = sorted(r["syscalls"].items(), key=lambda kv: (-kv[1]["calls"], kv[0]))
@@ -1278,6 +1280,12 @@ def time_against_calls(
     )
 
 
+def counted_driver(counts_header: dict, driver: dict) -> dict | None:
+    """Return the entry in a harness.syscalls header for the driver a bench
+    session's header describes, the one with the same command, or None."""
+    return next((d for d in counts_header["drivers"] if d["command"] == driver["command"]), None)
+
+
 def find_counts(header: dict) -> Path | None:
     """Return the newest finished file of counts made with the same driver
     binary as the session whose header this is, or None."""
@@ -1290,7 +1298,8 @@ def find_counts(header: dict) -> Path | None:
         lines = f.read_text().splitlines()
         if not lines or json.loads(lines[-1])["kind"] != "end":
             continue
-        if json.loads(lines[0])["driver"]["sha256"] == header["driver"]["sha256"]:
+        entry = counted_driver(json.loads(lines[0]), header["driver"])
+        if entry is not None and entry["sha256"] == header["driver"]["sha256"]:
             return f
     return None
 
@@ -1418,12 +1427,18 @@ def main(argv: list[str] | None = None) -> None:
                 continue
             sources["system-call counts"] = str(counts_file)
             counts = [json.loads(line) for line in counts_file.read_text().splitlines()]
-            if counts[0]["driver"]["sha256"] != records[0]["driver"]["sha256"]:
+            entry = counted_driver(counts[0], records[0]["driver"])
+            if entry is None:
+                print(f"{counts_file} has no counts for the session's driver.", file=sys.stderr)
+                continue
+            if entry["sha256"] != records[0]["driver"]["sha256"]:
                 print(
                     f"{counts_file} comes from a different driver binary than the session.",
                     file=sys.stderr,
                 )
-            charts["syscalls"] = partial(time_against_calls, data, count_rows(counts))
+            charts["syscalls"] = partial(
+                time_against_calls, data, count_rows(counts, entry["name"])
+            )
     # The names are right-aligned, so the paths after them line up.
     width = max(len(what) for what in sources) + 1
     for what, where in sources.items():

@@ -40,6 +40,12 @@ There are four modes:
   + the measured passes run on the main thread, the one whose thread ID is
     the process ID, which is the thread strace attaches to.
 
+  Before the first stop, the driver also calls
+  `prctl(PR_SET_PTRACER, <its parent's process ID>)`, which lets its parent's
+  descendants trace it. (This is necessary when `ptrace_scope` is 1 in Yama,
+  the default in Ubuntu.) On a kernel without Yama the call fails with
+  `EINVAL`, which the driver ignores.
+
 Arguments:
 
 - `<strategy>` is one of the implemented strategies (i.e., from

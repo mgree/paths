@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -399,7 +400,19 @@ static void run_time(const struct call *c, struct requests *r, double warmup, ui
         warmup_passes++;
     }
     free(order);
-    pid_t self = stop_around_passes ? getpid() : 0;
+    pid_t self = 0;
+    if (stop_around_passes) {
+        self = getpid();
+        // The harness's strace attaches at the first stop. Yama, at the
+        // ptrace_scope of 1 that Ubuntu sets, lets a process trace only its
+        // descendants, and that strace is the driver's sibling. Naming the
+        // parent with PR_SET_PTRACER lets the parent's descendants trace the
+        // driver. Without Yama, prctl fails with EINVAL, and there is nothing
+        // to allow.
+        if (prctl(PR_SET_PTRACER, (unsigned long)getppid(), 0, 0, 0) != 0 && errno != EINVAL) {
+            die("prctl");
+        }
+    }
     stop(self);
     uint64_t state = seed;
     struct outcomes os = {0};

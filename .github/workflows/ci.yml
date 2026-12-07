@@ -99,7 +99,7 @@ jobs:
         run: .venv/bin/pytest -v
 
       # Counting needs no quiet machine, unlike timing, so CI runs the counts
-      # on a short sweep; the run exits 1 if any count fails.
+      # for every driver on a short sweep; the run exits 1 if any count fails.
       - name: System-call counts
         run: .venv/bin/python -m harness.syscalls --sweeps harness/quick-sweeps.toml
 

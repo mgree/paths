@@ -14,6 +14,15 @@ C = DRIVERS["c"]
 # Each driver's simplest strategy: join the root and the request, and open.
 SIMPLEST = {"c": "string-concat", "rust": "join", "go": "join", "python": "join"}
 FILES = ["a/b/c/f", "a/b/c/g", "a/b/d/f"]
+# System calls a driver's runtime makes on the main thread now and then, of
+# its own accord, during the measured pass. Go's scheduler wakes other threads
+# with futex, preempts the main thread with a signal, whose handler ends in
+# rt_sigreturn, and grows its heap with mmap. The counts keep them, as real
+# costs of the language, but they vary from run to run, so the test of
+# repeatability ignores them.
+RUNTIME_CALLS = {
+    "go": {"futex", "rt_sigreturn", "mmap", "madvise", "epoll_pwait", "sched_yield", "nanosleep"},
+}
 
 pytestmark = pytest.mark.skipif(shutil.which("strace") is None, reason="strace isn't installed")
 
@@ -50,9 +59,17 @@ def test_string_concat_opens_and_closes_once_per_request(built: bench.Built) -> 
 
 @pytest.mark.parametrize("name", sorted(DRIVERS))
 def test_counts_are_the_same_from_run_to_run(built: bench.Built, name: str) -> None:
+    """The calls a strategy makes don't change from run to run; those its
+    language's runtime makes on its own may."""
     driver = DRIVERS[name]
     client.build(driver)
-    first = counts(driver, SIMPLEST[name], built)
+    runtime = RUNTIME_CALLS.get(name, set())  # ignored calls for this driver
+
+    def strategy_calls() -> syscalls.Counts:
+        counted = counts(driver, SIMPLEST[name], built)
+        return {call: n for call, n in counted.items() if call not in runtime}
+
+    first = strategy_calls()
     assert first, "the strategy made no system calls"
     for _ in range(4):
-        assert counts(driver, SIMPLEST[name], built) == first
+        assert strategy_calls() == first

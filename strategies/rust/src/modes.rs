@@ -11,8 +11,8 @@ use std::path::Path;
 use std::process;
 use std::time::{Duration, Instant};
 
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
+use rustix::io::Errno;
+use rustix::process::{PTracer, Pid, Signal, getpid, getppid, kill_process, set_ptracer};
 
 use crate::args::{Mode, Run};
 use crate::hist;
@@ -138,7 +138,20 @@ fn time<S: Strategy>(
         warmup_passes += 1;
     }
     drop(warmup_order);
-    let me = stop_around_passes.then(Pid::this);
+    let me = stop_around_passes.then(getpid);
+    // The harness's strace attaches at the first stop. Yama, at the
+    // ptrace_scope of 1 that Ubuntu sets, lets a process trace only its
+    // descendants, and that strace is the driver's sibling. Naming the parent
+    // with PR_SET_PTRACER lets the parent's descendants trace the driver.
+    // Without Yama, prctl fails with EINVAL, and there is nothing to allow.
+    // getppid gives None only when the parent is in another PID namespace,
+    // where no harness could trace from.
+    if stop_around_passes && let Some(parent) = getppid() {
+        match set_ptracer(PTracer::ProcessID(parent)) {
+            Ok(()) | Err(Errno::INVAL) => {}
+            Err(e) => die("prctl", &e.into()),
+        }
+    }
     stop(me);
 
     // actual passes
@@ -176,6 +189,6 @@ fn time<S: Strategy>(
 /// Stop the driver with SIGSTOP, if `me` holds its process ID.
 fn stop(me: Option<Pid>) {
     if let Some(me) = me {
-        kill(me, Signal::SIGSTOP).unwrap_or_else(|e| die("kill", &e.into()));
+        kill_process(me, Signal::STOP).unwrap_or_else(|e| die("kill", &e.into()));
     }
 }

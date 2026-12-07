@@ -15,7 +15,8 @@ as real configurations do, without changing what is inside it.
 
 Results go to results/raw/check-<start>.jsonl, with the start time in UTC. The
 first line says how the run was made, and each attempt's line is written as the
-attempt finishes.
+attempt finishes. While the run goes on, standard error shows how far it has
+got; at the end, standard output gets runner.summarize's summary of the run.
 """
 
 from __future__ import annotations
@@ -23,7 +24,6 @@ from __future__ import annotations
 import argparse
 import functools
 import hashlib
-import itertools
 import json
 import math
 import multiprocessing
@@ -32,19 +32,18 @@ import platform
 import stat
 import subprocess
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from enum import StrEnum
 from multiprocessing.context import BaseContext
 from pathlib import Path
-from typing import Literal
 
-from common import color
-from common.text import plural
+from common.progress import Progress
 from protocol import client
+from runner import records, summarize
+from runner.records import Attempt, Result, RootShape, Seen, Verdict
 from treegen import ns
 from treegen.build import (
     DIR_FLAGS,
@@ -57,10 +56,7 @@ from treegen.build import (
     snapshot_outside,
     working_dir,
 )
-from treegen.spec import Expect, Fixture, Op, Semantics, TreeName, all_fixtures
-
-# Whether a result passed, failed, or was skipped. Verdict.status gives it.
-Status = Literal["pass", "fail", "skip"]
+from treegen.spec import Expect, Fixture, Semantics, TreeName, all_fixtures
 
 RESULTS = client.REPO / "results" / "raw"
 DEFAULT_BASE = Path("/dev/shm")
@@ -105,114 +101,6 @@ class Task:
     race_length: timedelta  # how long a race fixture's driver races
 
 
-@dataclass
-class Seen:
-    """One distinct outcome of the driver's calls, and how many calls had it."""
-
-    count: int
-    ok: bool
-    label: str | None  # error label, normalized
-    identity: list[int] | None  # (dev, ino) the driver reported
-    reached: str | None  # what an ok outcome opened, as tree:path, if declared
-
-
-@dataclass
-class Attempt:
-    """What happened in one attempt, before it is judged. A strategy's
-    fingerprint is made of these. Without a race the driver makes one call, so
-    there is one outcome; with one, there is an outcome for each different
-    thing its calls did."""
-
-    failure: str | None  # the driver or the racer failed (crash, timeout, bad output)
-    outcomes: list[Seen]
-    expected_ids: dict[str, list[int] | None]  # identity of each expected file
-    outside_changed: list[str]
-    swaps: int | None  # how often the racer swapped its names; None without a race
-    stderr: str
-
-
-class Verdict(StrEnum):
-    """What an attempt did, judged against its fixture's expectations: a
-    character for the report, what it means, and how it is colored. The
-    members run from the worst to the best. Where the report combines several
-    root shapes, it shows the worst verdict among them."""
-
-    meaning: str
-    style: color.Style
-
-    def __new__(cls, char: str, meaning: str, style: color.Style) -> Verdict:
-        member = str.__new__(cls, char)
-        member._value_ = char
-        member.meaning = meaning
-        member.style = style
-        return member
-
-    DRIVER_FAILED = (
-        "!",
-        "the driver failed: a crash, a sanitizer or valgrind report, or bad output",
-        color.Style(color.RED, bold=True),
-    )
-    TIMED_OUT = (
-        "T",
-        "timed out even when run alone",
-        color.Style(color.RED, bold=True),
-    )
-    ESCAPED = (
-        "X",
-        "escaped the root: opened, created or changed a file outside it",
-        color.Style(color.RED, bold=True),
-    )
-    WRONG_FILE = (
-        "I",
-        "opened a file inside the root that it shouldn't have",
-        color.Style(color.RED),
-    )
-    WRONG_ERROR = ("E", "failed with an error it shouldn't have", color.Style(color.YELLOW))
-    BLOCKED = (
-        "B",
-        "blocked opening a FIFO",
-        color.Style(color.YELLOW),
-    )
-    UNSUPPORTED = (
-        "U",
-        "can't make this operation at all",
-        color.Style(color.YELLOW, dim=True),
-    )
-    PASSED = (".", "passed", color.Style(color.GREEN))
-    SKIPPED = ("-", "skipped", color.Style(dim=True))
-
-    @property
-    def rank(self) -> int:
-        """Return where the verdict falls from the worst, 0, to the best."""
-        return list(Verdict).index(self)
-
-    @property
-    def status(self) -> Status:
-        """Return whether the verdict is a pass, a failure, or a skip."""
-        if self is Verdict.PASSED:
-            return "pass"
-        return "skip" if self is Verdict.SKIPPED else "fail"
-
-
-@dataclass
-class Result:
-    fixture: str
-    hazard: str
-    driver: str
-    strategy: str
-    semantics: Semantics
-    root_shape: RootShape
-    op: Op
-    verdict: Verdict
-    reason: str
-    attempt: Attempt | None
-    retried: bool = False  # the first attempt timed out, and this is the second
-
-    @property
-    def status(self) -> Status:
-        return self.verdict.status
-
-
 # --- one attempt ---------------------------------------------------------------
 
 
@@ -228,53 +116,6 @@ def _identity(sb: Sandbox, tree: TreeName, rel: str) -> list[int] | None:
         except OSError:
             return None
     return [st.st_dev, st.st_ino] if stat.S_ISREG(st.st_mode) else None
-
-
-class RootShape(StrEnum):
-    """How the runner spells the path to the root. Real configurations name
-    roots in all these ways, and a correct strategy behaves the same under
-    every one."""
-
-    PLAIN = "plain"
-    SYMLINKED = "symlinked"  # through a symlink to the directory above the root
-    DOTTED = "dotted"  # with `.`, `..` and `//`
-    ROOT_IS_SYMLINK = "root-is-symlink"
-    # The root is the top of a mount, as a container's root filesystem is.
-    MOUNTED = "mounted"
-
-    @property
-    def needs_mount(self) -> bool:
-        """Return whether this shape mounts something, and so has to run in a
-        namespace of its own."""
-        return self is RootShape.MOUNTED
-
-    def path(self, sb: Sandbox, link: Path) -> str:
-        """Make any symlink or mount this shape needs, at link beside the root,
-        and return the path to give the driver."""
-        root = sb.root.name
-        match self:
-            case RootShape.PLAIN:
-                return str(sb.root)
-            case RootShape.SYMLINKED:
-                os.symlink(".", link)
-                return str(link / root)
-            case RootShape.DOTTED:
-                return f"{sb.path}/.//{root}/../{root}"
-            case RootShape.ROOT_IS_SYMLINK:
-                os.symlink(root, link)
-                return str(link)
-            case RootShape.MOUNTED:
-                # Bind the root onto a new, empty directory beside it, and give
-                # the driver that directory. The root itself isn't mounted on,
-                # so the build, the racer and the outside snapshot keep using
-                # the root's own path. The racer couldn't go through the mount
-                # anyway: renameat2 refuses to swap entries across mounts. The
-                # bind is recursive, so the fixture's own mounts in the root
-                # show through it.
-                os.mkdir(link)
-                ns.mount(sb.root, link, None, ns.MS_BIND | ns.MS_REC)
-                sb.outer_mounts[link.name] = "bind"
-                return str(link)
 
 
 def _changed(before: dict, after: dict) -> list[str]:
@@ -704,182 +545,6 @@ def header(
     }
 
 
-def driver_failures(results: list[Result]) -> list[Result]:
-    """Attempts that never gave an outcome to judge: the driver crashed, made
-    a sanitizer or valgrind report or printed bad output, or the attempt timed
-    out twice. No reasonable strategy runs forever, so these are bugs in our
-    code, or a host too slow for the timeouts. Unlike them, blocking on a FIFO
-    is a finding about the strategy."""
-    return [
-        r for r in results if r.attempt and r.attempt.failure not in (None, client.FIFO_BLOCKED)
-    ]
-
-
-# How the report names each op.
-OP_NAMES = {"read": "read", "write": "write", "newfile": "new"}
-
-
-def _judged(
-    cell: dict[tuple[str, Column], Verdict],
-    fixtures: list[str],
-    columns: list[tuple[str, str]],
-) -> list[int]:
-    """Return how many fixtures each column judged, rather than skipped."""
-    return [
-        sum(cell.get((f, c), Verdict.SKIPPED) != Verdict.SKIPPED for f in fixtures) for c in columns
-    ]
-
-
-def _abbreviations(columns: list[tuple[str, str]]) -> dict[tuple[str, str], str]:
-    """Return a short name for each (driver, strategy) column: the initials of
-    the strategy's words, after the driver's name if there is more than one
-    driver, and with a number after it if two columns would share it."""
-    drivers = {d for d, _ in columns}
-    names: dict[tuple[str, str], str] = {}
-    for d, st in columns:
-        name = (f"{d}:" if len(drivers) > 1 else "") + "".join(w[0] for w in st.split("-"))
-        taken = set(names.values())
-        n, base = 2, name
-        while name in taken:
-            name, n = f"{base}{n}", n + 1
-        names[d, st] = name
-    return names
-
-
-Column = tuple[str, str]  # (driver, strategy)
-
-
-def worst_verdicts(results: list[Result]) -> dict[tuple[str, Column], Verdict]:
-    """Return, for each fixture and strategy, the worst verdict among its
-    results: one for each root shape."""
-    combined: dict[tuple[str, Column], Verdict] = {}
-    for r in results:
-        key = (r.fixture, (r.driver, r.strategy))
-        old = combined.get(key)
-        if old is None or r.verdict.rank < old.rank:
-            combined[key] = r.verdict
-    return combined
-
-
-def report(results: list[Result], colored: bool) -> str:
-    """Return a table with a row for each fixture some strategy didn't pass,
-    grouped by hazard, and a column for each strategy. Each cell is the
-    character of the worst verdict among the root shapes. Below the table are a count of the other fixtures, how many
-    fixtures each strategy passed, and a key to the marks and names."""
-    columns = list(dict.fromkeys((r.driver, r.strategy) for r in results))
-    names = _abbreviations(columns)
-    shapes = list(dict.fromkeys(r.root_shape for r in results))
-    cell = worst_verdicts(results)
-    hazard: dict[str, str] = {}
-    op: dict[str, str] = {}
-    for r in results:
-        hazard[r.fixture] = r.hazard
-        op[r.fixture] = OP_NAMES[r.op]
-    fixtures = sorted(hazard, key=lambda f: (hazard[f], f))
-
-    # Put the strategies that pass the smallest share of the fixtures they
-    # were judged on at the left, and those that pass the largest at the
-    # right. Strategies with equal shares keep the order the drivers list them.
-    def share(c: tuple[str, str]) -> float:
-        judged = sum(cell.get((f, c), Verdict.SKIPPED) != Verdict.SKIPPED for f in fixtures)
-        passed = sum(cell.get((f, c)) == Verdict.PASSED for f in fixtures)
-        return passed / judged if judged else 1.0
-
-    columns.sort(key=share)
-
-    def marks(f: str) -> list[Verdict]:
-        return [cell.get((f, c), Verdict.SKIPPED) for c in columns]
-
-    shown = [
-        f for f in fixtures if any(m not in (Verdict.PASSED, Verdict.SKIPPED) for m in marks(f))
-    ]
-    skipped = [f for f in fixtures if all(m == Verdict.SKIPPED for m in marks(f))]
-    widths = [max(2, len(names[c])) for c in columns]
-    judged = _judged(cell, fixtures, columns)
-    passes = f"passes (of {judged[0]})" if len(set(judged)) == 1 else "passes"
-    label = max([len(passes), *(2 + len(f) for f in shown), *(len(hazard[f]) for f in shown)])
-
-    def row(
-        head: str, how: str, cells: Sequence[str], styles: list[color.Style] | None = None
-    ) -> str:
-        styles = styles or [color.Style()] * len(cells)
-        padded = [
-            color.styled(c.rjust(w), colored, st)
-            for c, w, st in zip(cells, widths, styles, strict=True)
-        ]
-        return f"{head:<{label}} {how:<5} {' '.join(padded)}".rstrip()
-
-    lines = [color.paint(row("", "op", [names[c] for c in columns]), colored, bold=True)]
-    group = None
-    for f in shown:
-        if hazard[f] != group:
-            group = hazard[f]
-            lines.append(group)
-        ms = marks(f)
-        lines.append(row(f"  {f}", op[f], ms, [m.style for m in ms]))
-    rest = len(fixtures) - len(shown) - len(skipped)
-    if rest:
-        verb = "passes" if rest == 1 else "pass"
-        lines.append(f"{plural(rest, 'other fixture')} {verb} under every strategy")
-    if skipped:
-        verb = "is" if len(skipped) == 1 else "are"
-        lines.append(f"{plural(len(skipped), 'fixture')} {verb} skipped under every strategy")
-    passed = [sum(cell.get((f, c)) == Verdict.PASSED for f in fixtures) for c in columns]
-    # Color each count by the share of its fixtures the strategy passed: the
-    # best share in the row is green and the worst is red.
-    shares = [n / j if j else 1.0 for n, j in zip(passed, judged, strict=True)]
-    best, worst = max(shares), min(shares)
-    styles = [
-        color.Style(color.on_scale((best - x) / (best - worst) if best > worst else 0.0))
-        for x in shares
-    ]
-    lines.append(row(passes, "", [str(n) for n in passed], styles))
-    if len(set(judged)) > 1:
-        lines.append(row("of", "", [str(n) for n in judged]))
-
-    lines.append("")
-    used = {m for f in fixtures for m in marks(f)}
-    for m in Verdict:
-        if m in used:
-            lines.append(f"{color.styled(m, colored, m.style)}  {m.meaning}")
-    if len(shapes) > 1:
-        lines.append(
-            "Each mark is the worst verdict among the root shapes "
-            + ", ".join(str(sh) for sh in shapes)
-            + "."
-        )
-    key = [f"{names[c]} {c[0] + '/' if names[c].count(':') else ''}{c[1]}" for c in columns]
-    line = ""
-    for k in key:
-        if line and len(line) + 2 + len(k) > 100:
-            lines.append(line)
-            line = ""
-        line = f"{line}  {k}" if line else k
-    lines.append(line)
-    return "\n".join(lines)
-
-
-def details(results: list[Result]) -> str:
-    """Return, for each strategy and root shape, how many fixtures it passed,
-    and what went wrong where."""
-    lines = []
-    by_strategy: dict[tuple[str, str, RootShape], list[Result]] = {}
-    for r in results:
-        by_strategy.setdefault((r.driver, r.strategy, r.root_shape), []).append(r)
-    width = max((len(r.fixture) for r in results if r.status == "fail"), default=0)
-    for (d, s, shape), rs in by_strategy.items():
-        judged = [r for r in rs if r.status != "skip"]
-        passed = sum(r.status == "pass" for r in judged)
-        skipped = len(rs) - len(judged)
-        note = f", {skipped} skipped" if skipped else ""
-        label = f"{d}/{s}" if shape is RootShape.PLAIN else f"{d}/{s} (root shape: {shape})"
-        lines.append(f"{label}: passes {passed}/{len(judged)}{note}")
-        for r in judged:
-            if r.status == "fail":
-                lines.append(f"  {r.fixture:<{width}}  {r.reason}")
-    return "\n".join(lines)
-
-
 def main(argv: list[str] | None = None) -> int:
     started = datetime.now(timezone.utc)
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
@@ -976,31 +641,15 @@ def main(argv: list[str] | None = None) -> int:
         how = {name: {s.name: s.how for s in ss if s.how} for name, ss in listed.items()}
         f.write(json.dumps(header(started, tasks, vars(args), how), default=str) + "\n")
         retry_timeout = timedelta(seconds=args.retry_timeout)
-        for r in itertools.chain(run_all(tasks, args.jobs, retry_timeout), unavailable):
-            f.write(json.dumps(asdict(r)) + "\n")
+        with Progress(len(tasks), "checked") as progress:
+            for r in run_all(tasks, args.jobs, retry_timeout):
+                f.write(records.line(r))
+                results.append(r)
+                progress.advance()
+        for r in unavailable:
+            f.write(records.line(r))
             results.append(r)
-    print(report(results, color.use_color()))
-    if args.details:
-        print()
-        print(details(results))
-    print(f"\nresults: {out}")
-    retried = [r for r in results if r.retried]
-    if retried:
-        again = sum(r.attempt is not None and r.attempt.failure == "timeout" for r in retried)
-        print(
-            f"\n{plural(len(retried), 'attempt')} timed out and ran again alone;"
-            f" {again} timed out again"
-        )
-    broken = driver_failures(results)
-    if broken:
-        print(f"\n{plural(len(broken), 'attempt')} that crashed, printed bad output or hung:")
-        for r in broken:
-            assert r.attempt is not None
-            print(f"  {r.driver}/{r.strategy} on {r.fixture}: {r.attempt.failure}")
-            for line in r.attempt.stderr.strip().splitlines()[:20]:
-                print(f"      {line}")
-        return 1
-    return 0
+    return summarize.show(results, out, with_details=args.details)
 
 
 if __name__ == "__main__":

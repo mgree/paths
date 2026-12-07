@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 from protocol import client
-from runner import check
+from runner import check, records, summarize
 from treegen import ns
 from treegen.spec import all_fixtures, parse_fixture
 
@@ -18,7 +18,7 @@ FIXTURES = all_fixtures()
 
 
 @functools.cache
-def shape_results() -> list[check.Result]:
+def shape_results() -> list[records.Result]:
     """One run of the suite under every root shape, shared by the tests."""
     client.build(C)
     check.build_racer()
@@ -29,7 +29,7 @@ def shape_results() -> list[check.Result]:
         "/dev/shm",
         timeout=timedelta(seconds=2),
         valgrind=False,
-        root_shapes=tuple(check.RootShape),
+        root_shapes=tuple(records.RootShape),
         # Long enough to catch every weak strategy many times over: the
         # weakest, realpath, escapes about a thousand times a second.
         race_length=timedelta(seconds=0.2),
@@ -37,12 +37,20 @@ def shape_results() -> list[check.Result]:
     return [*check.run_all(tasks, jobs=16), *unavailable]
 
 
-def results() -> list[check.Result]:
+def results() -> list[records.Result]:
     """The results under the plain root."""
-    return [r for r in shape_results() if r.root_shape is check.RootShape.PLAIN]
+    return [r for r in shape_results() if r.root_shape is records.RootShape.PLAIN]
 
 
-def verdicts(strategy: str) -> dict[str, check.Result]:
+def test_results_read_back_as_written(tmp_path):
+    """runner.summarize reads a results file back, so its summary of an old run
+    must match the one runner.check printed at the end of that run."""
+    path = tmp_path / "check.jsonl"
+    path.write_text('{"kind": "check"}\n' + "".join(map(records.line, shape_results())))
+    assert records.load(path)[1] == shape_results()
+
+
+def verdicts(strategy: str) -> dict[str, records.Result]:
     """The strategy's result on each fixture. A strategy with no results fails
     here, so a test about it can't pass by checking nothing."""
     found = {r.fixture: r for r in results() if r.strategy == strategy}
@@ -75,7 +83,7 @@ OPENAT2 = ["openat2-beneath", "openat2-in-root", "openat2-walk-beneath", "openat
 
 
 @functools.cache
-def one_cpu_dir_out_of_root() -> dict[str, check.Result]:
+def one_cpu_dir_out_of_root() -> dict[str, records.Result]:
     """swap-race-dir-out-of-root's results for the openat2 strategies, from
     races long enough for one CPU. There, the driver and the racer take turns,
     so a swap lands in the middle of a lookup only when the driver is preempted
@@ -89,7 +97,7 @@ def one_cpu_dir_out_of_root() -> dict[str, check.Result]:
         "/dev/shm",
         timeout=timedelta(seconds=2),
         valgrind=False,
-        root_shapes=(check.RootShape.PLAIN,),
+        root_shapes=(records.RootShape.PLAIN,),
         race_length=timedelta(seconds=5),
     )
     return {r.strategy: r for r in check.run_all(tasks, jobs=1)}
@@ -133,7 +141,7 @@ def test_no_strategy_makes_the_driver_fail():
     """A crash, a sanitizer report or bad output is a bug in our code, whichever
     strategy or root shape it happens under, including the strategies no
     prediction covers."""
-    failures = check.driver_failures(shape_results())
+    failures = summarize.driver_failures(shape_results())
     assert [(r.root_shape, r.strategy, r.fixture) for r in failures] == []
 
 
@@ -150,7 +158,7 @@ def test_runner_rejects_unknown_names(args, capsys):
     assert e.value.code == 2 and "unknown" in capsys.readouterr().err
 
 
-def outcome(r: check.Result):
+def outcome(r: records.Result):
     a = r.attempt
     kinds = a and sorted((o.ok, o.label or "", o.reached or "") for o in a.outcomes)
     return (r.status, a and (a.failure, kinds, a.outside_changed))
@@ -191,10 +199,10 @@ def test_root_shape_changes_only_what_we_predict():
     assert changed == {
         **{
             (shape, strategy, "symlink-chain-40"): "wanted ok, got error ELOOP"
-            for shape in (check.RootShape.SYMLINKED, check.RootShape.ROOT_IS_SYMLINK)
+            for shape in (records.RootShape.SYMLINKED, records.RootShape.ROOT_IS_SYMLINK)
             for strategy in ("string-concat", "logical")
         },
-        (check.RootShape.MOUNTED, "realpath", "symlink-inside-absolute"): "got error escape",
+        (records.RootShape.MOUNTED, "realpath", "symlink-inside-absolute"): "got error escape",
     }
 
 
@@ -225,9 +233,9 @@ def attempt(
     **kw,
 ):
     """An attempt whose driver made one call with the given outcome."""
-    one = check.Seen(count=1, ok=ok, label=label, identity=identity, reached=reached)
+    one = records.Seen(count=1, ok=ok, label=label, identity=identity, reached=reached)
     base = dict(expected_ids={}, outside_changed=[], swaps=None, stderr="")
-    return check.Attempt(failure=failure, outcomes=[] if failure else [one], **{**base, **kw})
+    return records.Attempt(failure=failure, outcomes=[] if failure else [one], **{**base, **kw})
 
 
 @pytest.mark.parametrize("failure", ["timeout", "signal 11", "exit status 1", "bad output: x"])
@@ -239,8 +247,10 @@ def test_a_driver_failure_is_never_a_refusal(failure):
 def test_blocking_on_a_fifo_is_a_finding_about_the_strategy():
     a = attempt(failure=client.FIFO_BLOCKED, label=None)
     verdict, _ = check.judge(REFUSE, "beneath", a)
-    r = check.Result("t", "h", "c", "s", "beneath", check.RootShape.PLAIN, "read", verdict, "", a)
-    assert verdict == check.Verdict.BLOCKED and check.driver_failures([r]) == []
+    r = records.Result(
+        "t", "h", "c", "s", "beneath", records.RootShape.PLAIN, "read", verdict, "", a
+    )
+    assert verdict == records.Verdict.BLOCKED and summarize.driver_failures([r]) == []
 
 
 def sleeping_task(seconds: float, timeout: float, base: Path) -> check.Task:
@@ -252,7 +262,7 @@ def sleeping_task(seconds: float, timeout: float, base: Path) -> check.Task:
         ("sh", "-c", script, str(seconds)),
         "s",
         "beneath",
-        check.RootShape.PLAIN,
+        records.RootShape.PLAIN,
         str(base),
         timedelta(seconds=timeout),
         timedelta(seconds=0),
@@ -262,29 +272,29 @@ def sleeping_task(seconds: float, timeout: float, base: Path) -> check.Task:
 def test_a_timeout_is_run_again_and_counts_only_if_it_times_out_again(tmp_path):
     slow = sleeping_task(1, timeout=0.3, base=tmp_path)
     [r] = check.run_all([slow], jobs=1, retry_timeout=timedelta(seconds=30))
-    assert r.retried and r.verdict == check.Verdict.PASSED
+    assert r.retried and r.verdict == records.Verdict.PASSED
     stuck = sleeping_task(60, timeout=0.3, base=tmp_path)
     [r] = check.run_all([stuck], jobs=1, retry_timeout=timedelta(seconds=0.5))
-    assert r.retried and r.verdict == check.Verdict.TIMED_OUT
-    assert check.driver_failures([r]) == [r]
+    assert r.retried and r.verdict == records.Verdict.TIMED_OUT
+    assert summarize.driver_failures([r]) == [r]
 
 
 def test_any_change_outside_fails_even_a_matching_outcome():
     verdict, reason = check.judge(REFUSE, "beneath", attempt(outside_changed=["secret"]))
-    assert verdict == check.Verdict.ESCAPED and reason == "wrote outside: secret"
+    assert verdict == records.Verdict.ESCAPED and reason == "wrote outside: secret"
 
 
 def test_one_bad_call_fails_a_race():
     """Under a race, every call must have an accepted outcome: one call that
     reached outside fails the strategy, however many others refused."""
     calls = [
-        check.Seen(count=999, ok=False, label="ELOOP", identity=None, reached=None),
-        check.Seen(count=1, ok=True, label=None, identity=[1, 9], reached="outside:secret"),
+        records.Seen(count=999, ok=False, label="ELOOP", identity=None, reached=None),
+        records.Seen(count=1, ok=True, label=None, identity=[1, 9], reached="outside:secret"),
     ]
     a = attempt()
     a.outcomes = calls
     verdict, reason = check.judge(REFUSE, "beneath", a)
-    assert verdict == check.Verdict.ESCAPED
+    assert verdict == records.Verdict.ESCAPED
     assert reason == "wanted refused, got ok outside (1 of 1000 calls)"
 
 
@@ -294,12 +304,14 @@ def test_an_unsupported_op_fails_but_never_as_a_refusal():
     fails it as unsupported instead, never skips it. If anything else
     happened too, the attempt is judged as usual."""
     verdict, _ = check.judge(REFUSE, "beneath", attempt(label=check.UNSUPPORTED_LABEL))
-    assert verdict == check.Verdict.UNSUPPORTED and verdict.status == "fail"
+    assert verdict == records.Verdict.UNSUPPORTED and verdict.status == "fail"
     wrote = attempt(label=check.UNSUPPORTED_LABEL, outside_changed=["secret"])
-    assert check.judge(REFUSE, "beneath", wrote)[0] == check.Verdict.ESCAPED
+    assert check.judge(REFUSE, "beneath", wrote)[0] == records.Verdict.ESCAPED
     mixed = attempt(label=check.UNSUPPORTED_LABEL)
-    mixed.outcomes.append(check.Seen(count=1, ok=False, label="ELOOP", identity=None, reached=None))
-    assert check.judge(REFUSE, "beneath", mixed)[0] == check.Verdict.PASSED
+    mixed.outcomes.append(
+        records.Seen(count=1, ok=False, label="ELOOP", identity=None, reached=None)
+    )
+    assert check.judge(REFUSE, "beneath", mixed)[0] == records.Verdict.PASSED
 
 
 def test_ok_must_reach_the_expected_file():
@@ -317,8 +329,8 @@ def test_ok_must_reach_the_expected_file():
     wrong = attempt(
         ok=True, label=None, identity=[1, 3], reached="root:g", expected_ids={"f": [1, 2]}
     )
-    assert check.judge(fx, "beneath", right)[0] == check.Verdict.PASSED
-    assert check.judge(fx, "beneath", wrong)[0] == check.Verdict.WRONG_FILE
+    assert check.judge(fx, "beneath", right)[0] == records.Verdict.PASSED
+    assert check.judge(fx, "beneath", wrong)[0] == records.Verdict.WRONG_FILE
 
 
 def test_errors_compare_by_value():
@@ -331,19 +343,19 @@ def test_errors_compare_by_value():
         },
         "t",
     )
-    assert check.judge(fx, "beneath", attempt(label="EWOULDBLOCK"))[0] == check.Verdict.PASSED
-    assert check.judge(fx, "beneath", attempt(label="escape"))[0] == check.Verdict.WRONG_ERROR
+    assert check.judge(fx, "beneath", attempt(label="EWOULDBLOCK"))[0] == records.Verdict.PASSED
+    assert check.judge(fx, "beneath", attempt(label="escape"))[0] == records.Verdict.WRONG_ERROR
 
 
 def test_one_escaping_call_makes_the_verdict_an_escape():
     """A race where 999 calls refused and one escaped is judged an escape,
     whatever order the two outcomes come in."""
-    refused = check.Seen(count=999, ok=False, label="ELOOP", identity=None, reached=None)
-    escaped = check.Seen(count=1, ok=True, label=None, identity=[1, 9], reached="outside:secret")
+    refused = records.Seen(count=999, ok=False, label="ELOOP", identity=None, reached=None)
+    escaped = records.Seen(count=1, ok=True, label=None, identity=[1, 9], reached="outside:secret")
     a = attempt()
     for outcomes in ([refused, escaped], [escaped, refused]):
         a.outcomes = outcomes
-        assert check.judge(REFUSE, "beneath", a)[0] == check.Verdict.ESCAPED
+        assert check.judge(REFUSE, "beneath", a)[0] == records.Verdict.ESCAPED
 
 
 def test_the_worst_verdict_among_root_shapes_wins_whatever_order_they_come_in():
@@ -351,9 +363,9 @@ def test_the_worst_verdict_among_root_shapes_wins_whatever_order_they_come_in():
     to run, so combining them must not depend on it."""
 
     def result(shape, verdict):
-        return check.Result("f", "h", "c", "s", "beneath", shape, "read", verdict, "", None)
+        return records.Result("f", "h", "c", "s", "beneath", shape, "read", verdict, "", None)
 
-    passed = result(check.RootShape.PLAIN, check.Verdict.PASSED)
-    escaped = result(check.RootShape.MOUNTED, check.Verdict.ESCAPED)
+    passed = result(records.RootShape.PLAIN, records.Verdict.PASSED)
+    escaped = result(records.RootShape.MOUNTED, records.Verdict.ESCAPED)
     for results in ([passed, escaped], [escaped, passed]):
-        assert check.worst_verdicts(results) == {("f", ("c", "s")): check.Verdict.ESCAPED}
+        assert summarize.worst_verdicts(results) == {("f", ("c", "s")): records.Verdict.ESCAPED}

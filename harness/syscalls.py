@@ -1,9 +1,10 @@
 """This module counts the system calls each strategy makes per call, on the
 cells of the benchmark's sweeps, and writes the counts to a JSONL file. It
 builds the same trees and requests as harness/bench.py, from the same seed,
-and counts each strategy on each cell and target with strace.
+and counts each driver's strategies on each cell and target with strace.
 
-Counts don't depend on timing, so this needs no bench mode. Each strategy runs
+Counts don't depend on timing, so this needs no bench mode, and the counts
+run at once, one for each CPU this process may use. Each strategy runs
 once in the protocol's time mode, with the flag that makes the driver stop
 itself just before its measured pass and just after it. strace attaches at
 the first stop and detaches at the second, so it counts that pass alone, not
@@ -15,9 +16,9 @@ strace attaches to the driver's main thread only, which makes the calls, so a
 runtime's background threads, such as Go's garbage collector, aren't counted.
 We do count work a runtime does on the main thread during the pass, however.
 
-The file starts with a header and ends with an end record. Each strategy,
-cell and target gets one record, holding the counts for one pass by system
-call and the outcomes of that pass's calls."""
+The file starts with a header and ends with an end record. Each driver,
+strategy, cell and target gets one record, holding the counts for one pass
+by system call and the outcomes of that pass's calls."""
 
 from __future__ import annotations
 
@@ -28,11 +29,13 @@ import signal
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict
 from datetime import timedelta
 from pathlib import Path
 
+from common.text import plural
 from harness import bench, system
 from protocol import client
 
@@ -152,15 +155,17 @@ def describe(counts: Counts, requests: int) -> str:
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="Count each strategy's system calls per call.")
+    p.add_argument(
+        "--driver", action="append", help="count only this driver (repeatable; default: all)"
+    )
     p.add_argument("--strategy", action="append", help="count only this strategy (repeatable)")
     p.add_argument("--target", action="append", choices=list(bench.TARGETS), help="(repeatable)")
     p.add_argument("--seed", type=int, default=1, help="the seed the trees are built from")
     p.add_argument("--sweeps", type=Path, default=bench.SWEEPS, help="the sweeps to count")
-    p.add_argument("--driver", default="c", help="the driver to count (default: c)")
     p.add_argument(
         "--out", type=Path, help="results file (default: results/raw/syscalls-<time>.jsonl)"
     )
-    p.add_argument("--no-build", action="store_true", help="do not build the driver first")
+    p.add_argument("--no-build", action="store_true", help="do not build the drivers first")
     args = p.parse_args(argv)
 
     if shutil.which("strace") is None:
@@ -172,20 +177,26 @@ def main(argv: list[str] | None = None) -> None:
     cpu = min(os.sched_getaffinity(0))
     caches = system.caches(cpu)
 
-    drivers = {d.name: d for d in client.load_drivers() if d.runs_here()}
-    if args.driver not in drivers:
-        p.error(f"no driver {args.driver!r} runs here (known: {', '.join(sorted(drivers))})")
-    driver = drivers[args.driver]
-    if not args.no_build:
-        client.build(driver)
-    offered = client.list_strategies(driver.command)
-    names = {s.name for s in offered}
-    unknown = sorted(set(args.strategy or ()) - names)
+    here = {d.name: d for d in client.load_drivers() if d.runs_here()}
+    unknown = sorted(set(args.driver or ()) - set(here))
     if unknown:
-        p.error(f"unknown strategy: {', '.join(unknown)}")
-    strategies = [
-        s for s in offered if not s.unavailable and (not args.strategy or s.name in args.strategy)
-    ]
+        p.error(f"no driver {', '.join(unknown)} runs here (known: {', '.join(sorted(here))})")
+    drivers = [d for name, d in here.items() if not args.driver or name in args.driver]
+    offered: dict[str, list[client.StrategyInfo]] = {}
+    for d in drivers:
+        if not args.no_build:
+            client.build(d)
+        offered[d.name] = client.list_strategies(d.command)
+    unknown = sorted(set(args.strategy or ()) - {s.name for ss in offered.values() for s in ss})
+    if unknown:
+        p.error(f"no driver offers strategy {', '.join(unknown)}")
+    chosen = {
+        d.name: [
+            s for s in offered[d.name]
+            if not s.unavailable and (not args.strategy or s.name in args.strategy)
+        ]
+        for d in drivers
+    }  # fmt: skip
     targets = args.target or list(bench.TARGETS)
     sweeps = bench.load_sweeps(args.sweeps)
     cells = list(dict.fromkeys(c for cs in sweeps.values() for c in cs))
@@ -196,7 +207,7 @@ def main(argv: list[str] | None = None) -> None:
     stamp = started.replace("-", "").replace(":", "")
     out_path = args.out or bench.RESULTS / f"syscalls-{stamp}.jsonl"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    failed = False
+    failed: list[tuple[str, client.Run]] = []
     with ExitStack() as stack:
         built, described = bench.build_trees(cells, targets, caches, args.seed, stack)
         out = stack.enter_context(open(out_path, "x"))
@@ -210,12 +221,20 @@ def main(argv: list[str] | None = None) -> None:
                 "machine": machine,
                 "caches": caches,
                 "strace": strace_version,
-                "driver": bench._driver_record(driver),
-                "unavailable": {s.name: s.unavailable for s in offered if s.unavailable},
-                "how": {s.name: s.how for s in offered if s.how},
+                "drivers": [
+                    {
+                        "name": d.name,
+                        **bench._driver_record(d),
+                        "strategies": [s.name for s in chosen[d.name]],
+                        "unavailable": {
+                            s.name: s.unavailable for s in offered[d.name] if s.unavailable
+                        },
+                        "how": {s.name: s.how for s in offered[d.name] if s.how},
+                    }
+                    for d in drivers
+                ],
                 "options": {
                     "targets": targets,
-                    "strategies": [s.name for s in strategies],
                     "seed": args.seed,
                     "bytes_per_dentry": bench.BYTES_PER_DENTRY,
                 },
@@ -223,21 +242,26 @@ def main(argv: list[str] | None = None) -> None:
                 "sweeps": {name: [asdict(c) for c in cs] for name, cs in sweeps.items()},
             },
         )
-        for b in built:
-            for s in strategies:
-                run, counts = count(driver, s.name, b)
-                failure = run.failure
-                failed |= bool(failure)
+        jobs = [(b, d, s) for b in built for d in drivers for s in chosen[d.name]]
+        # map gives the results in the jobs' order, so the file's order
+        # doesn't depend on which run finishes first.
+        with ThreadPoolExecutor(max_workers=len(os.sched_getaffinity(0))) as pool:
+            results = pool.map(lambda job: count(job[1], job[2].name, job[0]), jobs)
+            for i, ((b, d, s), (run, counts)) in enumerate(zip(jobs, results, strict=True), 1):
+                what = f"{b.target} {b.cell} {d.name} {s.name}"
+                if run.failure:
+                    failed.append((what, run))
                 bench._write(
                     out,
                     {
                         "kind": "count",
+                        "driver": d.name,
                         "target": b.target,
                         "cell": asdict(b.cell),
                         "strategy": s.name,
                         "semantics": s.semantics,
                         "requests": b.n_requests,
-                        "failure": failure,
+                        "failure": run.failure,
                         "outcomes": [
                             {"ok": o.ok, "label": o.label, "count": o.count} for o in run.outcomes
                         ],
@@ -247,15 +271,22 @@ def main(argv: list[str] | None = None) -> None:
                     },
                 )
                 outcome = ", ".join("ok" if o.ok else f"error {o.label}" for o in run.outcomes)
+                if outcome:
+                    outcome = f" ({outcome})"
                 print(
-                    f"{b.target} {b.cell} {s.name} ({outcome}): "
-                    f"{failure or describe(counts, b.n_requests)}",
+                    f"[{i}/{len(jobs)}] {what}{outcome}: "
+                    f"{run.failure or describe(counts, b.n_requests)}",
                     file=sys.stderr,
                 )
         bench._write(out, {"kind": "end", "finished": system.utc_now()})
     print(out_path)
     if failed:
-        sys.exit("At least one run failed; its record says why.")
+        print(f"\n{plural(len(failed), 'run')} failed:", file=sys.stderr)
+        for what, run in failed:
+            print(f"  {what}: {run.failure}", file=sys.stderr)
+            for line in run.stderr.strip().splitlines()[:20]:
+                print(f"      {line}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

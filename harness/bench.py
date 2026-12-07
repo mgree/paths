@@ -55,6 +55,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TextIO
 
+from common.progress import Progress
 from harness import system
 from protocol import client
 from treegen import forest
@@ -332,50 +333,60 @@ def build_trees(
     Return what each cell runs on, and a description of each cell for the
     header: its tree's shape, and how many entries its requests touch."""
     built, described = [], {}
+    # Each depth and name length gets one tree, which its cells share.
+    trees: dict[tuple[int, int | None], tuple[forest.Shape, list[Cell]]] = {}
     for depth, names in dict.fromkeys((c.depth, c.names) for c in cells):
         mine = [c for c in cells if (c.depth, c.names) == (depth, names)]
         lengths = forest.SURVEY if names is None else names
         shape = forest.shape_for(depth, max(c.entries(caches) for c in mine), lengths)
-        tree, files = forest.generate(shape, seed)
-        chosen = {}
-        for c in mine:
-            paths, touched = forest.working_set(files, c.entries(caches), seed)
-            chosen[c] = paths
-            described[c] = {
-                "fanout": list(shape.fanout),
-                "tree_entries": shape.entries,
-                "entries_wanted": c.entries(caches),
-                "entries": touched,
-                "requests": len(paths),
-            }
-        fx = Fixture(
-            name=f"bench-depth{depth}" + (f"-names{names}" if names else ""),
-            hazard="none",
-            about="A benchmark tree: no symlinks, no .., no mounts.",
-            root_name="root",
-            requires=(),
-            root=tree,
-            outside=Tree(),
-            request=Request("read", files[0]),
-            expect=(Expect("ok", file=files[0]),),
-            expect_in_root=(Expect("ok", file=files[0]),),
-        )
-        for target in targets:
-            base = TARGETS[target]
-            base.mkdir(parents=True, exist_ok=True)
-            sb = stack.enter_context(build_fixture(fx, base))
-            cwd = working_dir(fx, sb)
+        trees[depth, names] = shape, mine
+    # Generating a tree and building it on each target each take time in
+    # proportion to its entries, so progress is counted in entries.
+    work = sum(shape.entries for shape, _ in trees.values()) * (1 + len(targets))
+    with Progress(work, "building trees") as progress:
+        for (depth, names), (shape, mine) in trees.items():
+            tree, files = forest.generate(shape, seed)
+            progress.advance(shape.entries)
+            chosen = {}
             for c in mine:
-                # The request file goes beside the root, so no request can reach it.
-                requests = sb.path / free_name(fx, f"requests-{c.working_set}")
-                client.write_requests(requests, chosen[c])
-                st = _stat_beneath(sb.root, chosen[c][0])
-                built.append(
-                    Built(
-                        target, c, str(sb.root), cwd, chosen[c][0], (st.st_dev, st.st_ino),
-                        requests, len(chosen[c]),
-                    )
-                )  # fmt: skip
+                paths, touched = forest.working_set(files, c.entries(caches), seed)
+                chosen[c] = paths
+                described[c] = {
+                    "fanout": list(shape.fanout),
+                    "tree_entries": shape.entries,
+                    "entries_wanted": c.entries(caches),
+                    "entries": touched,
+                    "requests": len(paths),
+                }
+            fx = Fixture(
+                name=f"bench-depth{depth}" + (f"-names{names}" if names else ""),
+                hazard="none",
+                about="A benchmark tree: no symlinks, no .., no mounts.",
+                root_name="root",
+                requires=(),
+                root=tree,
+                outside=Tree(),
+                request=Request("read", files[0]),
+                expect=(Expect("ok", file=files[0]),),
+                expect_in_root=(Expect("ok", file=files[0]),),
+            )
+            for target in targets:
+                base = TARGETS[target]
+                base.mkdir(parents=True, exist_ok=True)
+                sb = stack.enter_context(build_fixture(fx, base))
+                progress.advance(shape.entries)
+                cwd = working_dir(fx, sb)
+                for c in mine:
+                    # The request file goes beside the root, so no request can reach it.
+                    requests = sb.path / free_name(fx, f"requests-{c.working_set}")
+                    client.write_requests(requests, chosen[c])
+                    st = _stat_beneath(sb.root, chosen[c][0])
+                    built.append(
+                        Built(
+                            target, c, str(sb.root), cwd, chosen[c][0], (st.st_dev, st.st_ino),
+                            requests, len(chosen[c]),
+                        )
+                    )  # fmt: skip
     return built, described
 
 

@@ -45,6 +45,8 @@ MASK = (1 << 64) - 1
 # can trace them alone. It traces only the main thread, the one whose thread
 # ID is the process ID, which is the only one this driver has.
 STOP_FLAG = "--stop-around-passes"
+# From <linux/prctl.h>, for the prctl call that STOP_FLAG makes.
+PR_SET_PTRACER = 0x59616D61
 
 
 def usage(why: str) -> NoReturn:
@@ -193,6 +195,24 @@ def time_passes(c: Caller, file: str, warmup: float, passes: int, seed: int, sto
         warm_passes += 1
 
     pid = os.getpid() if stop else None
+    if stop:
+        # The harness's strace attaches at the first stop. Yama, at the
+        # ptrace_scope of 1 that Ubuntu sets, lets a process trace only its
+        # descendants, and that strace is the driver's sibling. Naming the
+        # parent with PR_SET_PTRACER lets the parent's descendants trace the
+        # driver. Without Yama, prctl fails with EINVAL, and there is nothing
+        # to allow.
+        # ctypes is imported here, not at the top, because importing it opens a
+        # descriptor for libffi that stays open until the driver exits, which
+        # the correctness runner's valgrind mode would report as leaked.
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        args = (PR_SET_PTRACER, os.getppid(), 0, 0, 0)
+        if libc.prctl(*map(ctypes.c_ulong, args)) != 0:
+            err = ctypes.get_errno()
+            if err != errno.EINVAL:
+                raise OSError(err, os.strerror(err), "prctl")
     stop_if(pid)
     rng = SplitMix64(seed)
     tally: Counter[Outcome] = Counter()

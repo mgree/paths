@@ -12,7 +12,7 @@ import os
 import shutil
 import stat
 import tempfile
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -101,6 +101,50 @@ def open_dir(base_fd: int, rel: str) -> Generator[int]:
         os.close(fd)
 
 
+class _Walk:
+    """Opens directories below base_fd as open_dir does, one component at a
+    time with no symlinks, but keeps the last directory and its ancestors
+    open. Asked for a directory, it opens only the components that differ from
+    the last one's, so entries visited subtree by subtree, as in_walk_order
+    sorts them, cost about one open each instead of one per level."""
+
+    def __init__(self, base_fd: int) -> None:
+        self.base_fd = base_fd
+        self.parts: list[str] = []
+        self.fds: list[int] = []  # fds[i] is the directory parts[: i + 1] names
+
+    def open(self, rel: str) -> int:
+        """Return a descriptor for the directory rel, which stays open until
+        the next call or close."""
+        parts = rel.split("/") if rel else []
+        same = 0
+        for mine, theirs in zip(self.parts, parts, strict=False):
+            if mine != theirs:
+                break
+            same += 1
+        self._close_from(same)
+        for part in parts[same:]:
+            parent = self.fds[-1] if self.fds else self.base_fd
+            self.fds.append(os.open(part, DIR_FLAGS, dir_fd=parent))
+            self.parts.append(part)
+        return self.fds[-1] if self.fds else self.base_fd
+
+    def close(self) -> None:
+        self._close_from(0)
+
+    def _close_from(self, i: int) -> None:
+        for fd in self.fds[i:]:
+            os.close(fd)
+        del self.fds[i:], self.parts[i:]
+
+
+def in_walk_order(entries: Iterable[Entry]) -> list[Entry]:
+    """Return entries sorted by their paths' components, which puts each
+    directory before everything under it, and keeps each subtree together. A
+    plain sort of the paths does neither for siblings such as "a" and "a-b"."""
+    return sorted(entries, key=lambda e: e.path.split("/"))
+
+
 def _unlock(stack: ExitStack, dir_fd: int, name: str, need: int, grant: int) -> None:
     """If name lacks any of the owner bits in `need`, add the bits in `grant`,
     and have `stack` restore the old mode on exit."""
@@ -143,32 +187,46 @@ def _build_trees(fds: dict[TreeName, int], fx: Fixture, sb: Sandbox) -> None:
     the directory exists, so everything under it is built inside the mount.
     fds maps "root" and "outside" to their bases."""
     casefold = {m.at for m in fx.mounts if m.type == "casefold"}
-    trees: dict[TreeName, Tree] = {"outside": fx.outside, "root": fx.root}
-    for kind in ("dir", "file", "fifo", "hardlink", "symlink"):
-        for label, tree in trees.items():
-            for e in tree.sorted():  # parents sort before children
-                if e.kind == kind:
-                    _create(fds, label, e, fx.name, sb)
-                    if label == "root" and e.path in casefold:
-                        _mount_casefold(fds["root"], e.path, sb)
+    trees: dict[TreeName, list[Entry]] = {
+        "outside": in_walk_order(fx.outside.entries.values()),
+        "root": in_walk_order(fx.root.entries.values()),
+    }
+    walks = {label: _Walk(fd) for label, fd in fds.items()}
+    try:
+        for kind in ("dir", "file", "fifo", "hardlink", "symlink"):
+            for label, entries in trees.items():
+                for e in entries:
+                    if e.kind == kind:
+                        _create(fds, walks[label], label, e, fx.name, sb)
+                        if label == "root" and e.path in casefold:
+                            # Descriptors opened before the mount would see
+                            # the directory under it.
+                            walks[label].close()
+                            _mount_casefold(fds["root"], e.path, sb)
+    finally:
+        for w in walks.values():
+            w.close()
 
 
-def _create(fds: dict[TreeName, int], label: TreeName, e: Entry, fixture: str, sb: Sandbox) -> None:
+def _create(
+    fds: dict[TreeName, int], walk: _Walk, label: TreeName, e: Entry, fixture: str, sb: Sandbox
+) -> None:
     head, name = _split(e.path)
-    with open_dir(fds[label], head) as fd:
-        if e.kind == "dir":
+    fd = walk.open(head)
+    match e.kind:
+        case "dir":
             os.mkdir(name, 0o700, dir_fd=fd)
-        elif e.kind == "file":
+        case "file":
             with opened(name, NEW_FILE_FLAGS, 0o600, dir_fd=fd) as ffd:
                 os.write(ffd, _file_contents(fixture, label, e.path))
-        elif e.kind == "fifo":
+        case "fifo":
             os.mkfifo(name, 0o600, dir_fd=fd)
-        elif e.kind == "hardlink":
+        case "hardlink":
             src_tree, src = split_ref(e.link)
             src_head, src_name = _split(src)
             with open_dir(fds[src_tree], src_head) as sfd:
                 os.link(src_name, name, src_dir_fd=sfd, dst_dir_fd=fd, follow_symlinks=False)
-        else:
+        case _:
             os.symlink(expand(e.link, sb.root, sb.path), name, dir_fd=fd)
 
 
@@ -196,15 +254,20 @@ def _mount_late(fx: Fixture, sb: Sandbox) -> None:
 
 
 def _apply_modes(base_fd: int, tree: Tree) -> None:
-    """chmod every entry except symlinks, deepest first, so that no directory
-    loses its permissions before the entries under it are done."""
-    for e in sorted(tree.entries.values(), key=lambda e: -e.path.count("/")):
-        mode = e.effective_mode()
-        if mode is None or e.kind == "hardlink":
-            continue  # a hard link shares its source's mode
-        head, name = _split(e.path)
-        with open_dir(base_fd, head) as fd:
-            os.chmod(name, mode, dir_fd=fd)
+    """chmod every entry except symlinks, each before the directories above
+    it, so that no directory loses its permissions before the entries under it
+    are done. The reverse of in_walk_order puts every entry before its
+    ancestors."""
+    walk = _Walk(base_fd)
+    try:
+        for e in reversed(in_walk_order(tree.entries.values())):
+            mode = e.effective_mode()
+            if mode is None or e.kind == "hardlink":
+                continue  # a hard link shares its source's mode
+            head, name = _split(e.path)
+            os.chmod(name, mode, dir_fd=walk.open(head))
+    finally:
+        walk.close()
 
 
 def build_fixture(fx: Fixture, base: str | Path | None = None) -> Sandbox:

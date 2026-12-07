@@ -12,6 +12,7 @@ import string
 import tomllib
 import unicodedata
 from functools import cache
+from itertools import accumulate
 from pathlib import Path
 
 from .spec import SpecError
@@ -103,8 +104,16 @@ class NameGen:
             raise SpecError(f"unknown character classes {sorted(unknown)}")
         if not any(w > 0 for w in chars.values()) or any(w < 0 for w in chars.values()):
             raise SpecError("character weights must be non-negative, not all zero")
-        self.classes = [c for c, w in chars.items() if w > 0]
-        self.weights = [chars[c] for c in self.classes]
+        # Drawing a class by its weight and then a character from its pool
+        # gives each character its class's weight divided by the pool's size,
+        # so _draw picks from all the pools at once with those weights.
+        self.chars = [c for cls, w in chars.items() if w > 0 for c in CLASSES[cls]]
+        self.cum_weights = list(
+            accumulate(
+                w / len(CLASSES[cls]) for cls, w in chars.items() if w > 0 for _ in CLASSES[cls]
+            )
+        )
+        self.nbytes = {c: len(c.encode()) for c in self.chars}
         self.taken: dict[str, set[str]] = {}
 
     def length(self, kind: str) -> int:
@@ -114,17 +123,19 @@ class NameGen:
         return self.rng.choices(lens, counts)[0]
 
     def _draw(self, nbytes: int) -> str:
+        """Return a name of exactly nbytes UTF-8 bytes. A name has at most as
+        many characters as bytes, so one draw of nbytes characters is enough;
+        a character too wide for the bytes left is replaced with ASCII."""
         out: list[str] = []
         left = nbytes
-        while left:
-            cls = self.rng.choices(self.classes, self.weights)[0]
-            c = self.rng.choice(CLASSES[cls])
-            n = len(c.encode())
+        for c in self.rng.choices(self.chars, cum_weights=self.cum_weights, k=nbytes):
+            n = self.nbytes[c]
             if n > left:
-                c = self.rng.choice(ASCII_FILL)
-                n = 1
+                c, n = self.rng.choice(ASCII_FILL), 1
             out.append(c)
             left -= n
+            if not left:
+                break
         return "".join(out)
 
     def fresh(self, directory: str, kind: str) -> str:

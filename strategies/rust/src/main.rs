@@ -26,7 +26,8 @@ use std::path::Path;
 use std::process;
 use std::sync::OnceLock;
 
-use nix::sys::stat::{Mode, umask};
+use rustix::fs::Mode;
+use rustix::process::umask;
 
 use args::Command;
 use strategies::STRATEGIES;

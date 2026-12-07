@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // A caller makes calls with one strategy and one operation.
@@ -107,6 +110,16 @@ func timePasses(w io.Writer, c caller, file string, warmup time.Duration, passes
 	pid := 0
 	if stop {
 		pid = syscall.Getpid()
+		// The harness's strace attaches at the first stop. Yama, at the
+		// ptrace_scope of 1 that Ubuntu sets, lets a process trace only its
+		// descendants, and that strace is the driver's sibling. Naming the
+		// parent with PR_SET_PTRACER lets the parent's descendants trace the
+		// driver. Without Yama, prctl fails with EINVAL, and there is nothing
+		// to allow.
+		err := unix.Prctl(unix.PR_SET_PTRACER, uintptr(os.Getppid()), 0, 0, 0)
+		if err != nil && !errors.Is(err, unix.EINVAL) {
+			log.Fatal(err)
+		}
 	}
 	stopIf(pid)
 	rng := splitMix64(seed)
