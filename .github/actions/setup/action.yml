@@ -46,13 +46,24 @@ runs:
         fi
         sudo sysctl -w vm.mmap_rnd_bits=28
 
-    # pyproject.toml points pyright at .venv, so CI uses one too.
+    # pyproject.toml points pyright at .venv, so CI uses one too. The Python
+    # driver runs on the python3 on PATH, so .venv/bin goes first on PATH for
+    # the later steps, as it does in an activated venv.
     - name: Install dev tools
       shell: bash
       run: |
         python -m venv .venv
         .venv/bin/pip install --upgrade pip
         .venv/bin/pip install --group dev
+        echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+    # libpathrs's Python bindings, which the Python driver needs. They build
+    # against libpathrs's C library, which the make builds from the crate's
+    # source with the runner image's Rust toolchain. This comes before the
+    # type check, which reads the bindings' types.
+    - name: Install libpathrs's Python bindings
+      shell: bash
+      run: make -C strategies/python
 
     - name: Check that mounts work
       shell: bash

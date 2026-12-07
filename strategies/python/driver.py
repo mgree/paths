@@ -27,11 +27,13 @@ from pathlib import Path
 from typing import NamedTuple, NoReturn
 
 from idioms import HttpServer, Join, Pathlib, Realpath, Resolve
+from libpathrs import Libpathrs
 from strategy import Op, Refused, Strategy
 from walk import WalkBeneath, WalkInRoot
 
 STRATEGIES: dict[str, type[Strategy]] = {
-    s.name: s for s in [Join, Pathlib, Realpath, Resolve, HttpServer, WalkBeneath, WalkInRoot]
+    s.name: s
+    for s in [Join, Pathlib, Realpath, Resolve, HttpServer, WalkBeneath, WalkInRoot, Libpathrs]
 }
 
 MASK = (1 << 64) - 1

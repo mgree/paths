@@ -28,6 +28,9 @@ command = ["strategies/go/build/driver-valgrind"]  # built with -tags=valgrind
 memcheck = false  # memcheck reports errors in the Go runtime on every run
 
 [python]
+# The build installs pathrs, libpathrs's Python bindings, into the python3 on
+# PATH, which is the one the driver runs on.
+build = [["make", "-s", "-C", "strategies/python"]]
 command = ["strategies/python/driver.py"]  # runs the python3 on PATH; serves correctness runs too
 platforms = ["linux"]  # the walk needs O_PATH
 
