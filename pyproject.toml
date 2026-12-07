@@ -22,6 +22,7 @@ dev = [
     "pyperf @ git+https://github.com/psf/pyperf.git@5d1ee0dd5aaa825982401c617638a607c865d203",
     "altair==6.3.0",
     "vl-convert-python==1.9.0.post1",
+    "pip-licenses==6.0.1",
 ]
 
 [tool.pytest.ini_options]

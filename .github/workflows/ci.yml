@@ -81,6 +81,20 @@ jobs:
           --allowed_licenses=MIT,Apache-2.0,BSD-2-Clause,BSD-3-Clause
           --ignore github.com/cyphar/filepath-securejoin
 
+      # Licences of the packages the Python driver needs beyond the standard
+      # library: pathrs, libpathrs's bindings, and the packages it requires,
+      # as pip show pathrs lists them, and theirs. pip-licenses doesn't follow
+      # requirements itself, so a new one must be added here. pathrs is
+      # skipped because it is MPL-2.0, which we accept for it alone. The rest of
+      # the venv, the tools and libraries for testing and analysis, isn't
+      # checked: none of it is part of a driver.
+      - name: Check the Python driver's licences
+        run: >
+          .venv/bin/pip-licenses
+          --packages pathrs cffi pycparser typing_extensions
+          --ignore-packages pathrs
+          --allow-only 'MIT;MIT-0;Apache-2.0;BSD-2-Clause;BSD-3-Clause;PSF-2.0'
+
       - name: Tests
         run: .venv/bin/pytest -v
 
