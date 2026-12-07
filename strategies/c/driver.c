@@ -6,7 +6,8 @@
 //   driver list
 //   driver once                                  <strategy> <op> <root> <path>
 //   driver race                        <seconds> <strategy> <op> <root> <path>
-//   driver time <warmup-seconds> <passes> <seed> <strategy> <op> <root> <requests>
+//   driver time [--stop-around-passes]
+//               <warmup-seconds> <passes> <seed> <strategy> <op> <root> <requests>
 //
 // Exit status: 0 when the command ran (a strategy's errors are outcomes);
 // 2 for bad arguments; 3 for a strategy this host cannot run; 1 for anything
@@ -17,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -38,7 +40,8 @@ static _Noreturn void usage(const char *why) {
             "usage: %s list\n"
             "       %s once                                  <strategy> <op> <root> <path>\n"
             "       %s race                        <seconds> <strategy> <op> <root> <path>\n"
-            "       %s time <warmup-seconds> <passes> <seed> <strategy> <op> <root> <requests>\n",
+            "       %s time [--stop-around-passes]\n"
+            "                 <warmup-seconds> <passes> <seed> <strategy> <op> <root> <requests>\n",
             NAME, why, NAME, NAME, NAME, NAME);
     exit(2);
 }
@@ -361,13 +364,23 @@ static void shuffle(const char **v, size_t n, uint64_t *state) {
     }
 }
 
+// With --stop-around-passes, time mode stops the driver with SIGSTOP just
+// before its first measured pass and just after its last, so that the harness
+// can trace the measured passes alone. The process ID is read once,
+// beforehand, so each stop is one kill call.
+static void stop(pid_t self) {
+    if (self != 0 && kill(self, SIGSTOP) != 0) {
+        die("kill");
+    }
+}
+
 // Make whole warm-up passes until warmup seconds have passed, then the
 // measured passes. The warm-up shuffles a copy of the requests with a
 // generator of its own, started from the seed's complement, so the measured
 // passes make the same calls in the same order however many warm-up passes
 // there were.
 static void run_time(const struct call *c, struct requests *r, double warmup, uint64_t passes,
-                     uint64_t seed) {
+                     uint64_t seed, bool stop_around_passes) {
     struct call k = *c;
     const char **order = malloc(r->n * sizeof *order);
     if (order == NULL) {
@@ -386,6 +399,8 @@ static void run_time(const struct call *c, struct requests *r, double warmup, ui
         warmup_passes++;
     }
     free(order);
+    pid_t self = stop_around_passes ? getpid() : 0;
+    stop(self);
     uint64_t state = seed;
     struct outcomes os = {0};
     uint64_t total = 0;
@@ -400,6 +415,7 @@ static void run_time(const struct call *c, struct requests *r, double warmup, ui
             count(&os, &o, true)->hist[bucket(took)]++;
         }
     }
+    stop(self);
     print_outcomes(&os, false);
     printf("TIME %" PRIu64 "\n", total);
     printf("WARMUP %" PRIu64 "\n", warmup_passes);
@@ -475,6 +491,13 @@ int main(int argc, char **argv) {
         usage("unknown command");
     }
     enum mode mode = modes[m].mode;
+    bool stop_around_passes = false;
+    if (mode == TIME && argc > 2 && strcmp(argv[2], "--stop-around-passes") == 0) {
+        stop_around_passes = true;
+        // Drop the flag, so the positional arguments keep their places.
+        argv++;
+        argc--;
+    }
 
     // parse the rest of the arguments
     int before = modes[m].before;
@@ -535,7 +558,7 @@ int main(int argc, char **argv) {
         break;
     case TIME: {
         struct requests r = read_requests(last);
-        run_time(&c, &r, seconds, passes, seed);
+        run_time(&c, &r, seconds, passes, seed, stop_around_passes);
         release_requests(&r);
         break;
     }

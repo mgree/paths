@@ -180,3 +180,20 @@ def test_failed_build_reports_what_it_printed():
     # Compiler errors go to standard error; they must reach the exception.
     with pytest.raises(client.BuildError, match="x.c:1: error"):
         client.run_build(["sh", "-c", "echo 'x.c:1: error: expected ;' >&2; exit 2"])
+
+
+def test_a_driver_that_exits_instead_of_stopping_fails_at_once(tmp_path):
+    """A driver that exits before its first stop must fail as soon as it
+    exits, not when the timeout runs out. invoke appends the mode and its
+    arguments, which sh takes as the script's positional parameters."""
+    start = time.monotonic()
+    run = client.invoke(
+        ("sh", "-c", "exit 3", "sh"),
+        "time",
+        [],
+        cwd=tmp_path,
+        timeout=timedelta(seconds=30),
+        around_passes=lambda pid, deadline: client.wait_until_stopped(pid, deadline, "first"),
+    )
+    assert run.failure is not None and "status 3" in run.failure
+    assert time.monotonic() - start < 5

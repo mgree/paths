@@ -46,7 +46,8 @@ fn usage(why: &str) -> ! {
          usage: {n} list\n       \
          {n} once                                  <strategy> <op> <root> <path>\n       \
          {n} race                        <seconds> <strategy> <op> <root> <path>\n       \
-         {n} time <warmup-seconds> <passes> <seed> <strategy> <op> <root> <requests>"
+         {n} time [--stop-around-passes]\n                \
+         <warmup-seconds> <passes> <seed> <strategy> <op> <root> <requests>"
     );
     process::exit(2);
 }

@@ -1,14 +1,19 @@
 """This module counts the system calls each strategy makes per call, on the
 cells of the benchmark's sweeps, and writes the counts to a JSONL file. It
 builds the same trees and requests as harness/bench.py, from the same seed,
-and runs each strategy on each cell and target under strace -c.
+and counts each strategy on each cell and target with strace.
 
-Counts don't depend on timing, so this needs neither bench mode nor a warm-up.
-Each strategy runs twice in the protocol's time mode, with no warm-up: once
-making one pass through the cell's requests, and once making two. The two runs
-start, read their requests and exit in the same way, so the second run's
-counts minus the first's are exactly one pass's calls. strace follows every
-thread, so a driver with background threads would add their calls too.
+Counts don't depend on timing, so this needs no bench mode. Each strategy runs
+once in the protocol's time mode, with the flag that makes the driver stop
+itself just before its measured pass and just after it. strace attaches at
+the first stop and detaches at the second, so it counts that pass alone, not
+the driver's start or exit, which vary from run to run in languages with a
+runtime. A warm-up pass comes first, so that work done only on the first call,
+such as a runtime setting up for its first open, isn't counted either.
+
+strace attaches to the driver's main thread only, which makes the calls, so a
+runtime's background threads, such as Go's garbage collector, aren't counted.
+We do count work a runtime does on the main thread during the pass, however.
 
 The file starts with a header and ends with an end record. Each strategy,
 cell and target gets one record, holding the counts for one pass by system
@@ -19,6 +24,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -39,7 +45,14 @@ TIMEOUT_MARGIN = timedelta(seconds=30)
 # for each request; any seed will do.
 ORDER_SEED = 1
 
-STRACE = ["strace", "--follow-forks", "--summary-only", "--summary-columns=name,calls,errors"]
+# Any warm-up longer than 0 makes at least one whole pass.
+WARMUP = timedelta(microseconds=1)
+
+STRACE = ["strace", "--summary-only", "--summary-columns=name,calls,errors"]
+
+# The driver's second stop is one call of this, made while strace is attached,
+# which count takes off.
+STOP_CALL = "kill"
 # The header strace gives those columns.
 SUMMARY_HEADER = ["syscall", "calls", "errors"]
 
@@ -68,37 +81,58 @@ def parse_summary(text: str) -> Counts:
     return counts
 
 
-def count(
-    driver: client.Driver, strategy: str, built: bench.Built, passes: int
-) -> tuple[client.Run, Counts]:
-    """Run strategy on built's requests under strace, making passes passes and
-    no warm-up. Return the run and the counts of every system call the driver
-    made, from start to exit."""
+def count(driver: client.Driver, strategy: str, built: bench.Built) -> tuple[client.Run, Counts]:
+    """Run strategy on built's requests, making one warm-up pass and one
+    measured pass, and count the measured pass's system calls. Return the run
+    and the counts."""
     with tempfile.TemporaryDirectory() as tmp:
         summary = Path(tmp) / "summary"
-        command = (*STRACE, "--output", str(summary), *client.absolute(driver.command))
-        timeout = passes * built.n_requests * TIMEOUT_PER_CALL + TIMEOUT_MARGIN
+        timeout = 2 * built.n_requests * TIMEOUT_PER_CALL + TIMEOUT_MARGIN
         run = client.time(
-            command, timedelta(0), passes, ORDER_SEED, strategy, "read", built.root,
-            built.requests, cwd=built.cwd, timeout=timeout,
+            driver.command, WARMUP, 1, ORDER_SEED, strategy, "read", built.root,
+            built.requests, cwd=built.cwd, timeout=timeout, around_passes=trace_passes(summary),
         )  # fmt: skip
         if run.failure:
             return run, {}
-        return run, parse_summary(summary.read_text())
+        counts = parse_summary(summary.read_text())
+    calls, errors = counts.pop(STOP_CALL, (0, 0))
+    if calls == 0:
+        raise ValueError(f"strace counted no {STOP_CALL} call, which stopped the driver")
+    if calls > 1 or errors:
+        counts[STOP_CALL] = (calls - 1, errors)
+    return run, counts
 
 
-def one_pass(one: Counts, two: Counts) -> Counts:
-    """Return the counts of one pass: those of a run of two passes minus those
-    of a run of one."""
-    out = {}
-    for name in sorted(one.keys() | two.keys()):
-        calls = two.get(name, (0, 0))[0] - one.get(name, (0, 0))[0]
-        errors = two.get(name, (0, 0))[1] - one.get(name, (0, 0))[1]
-        if calls < 0 or errors < 0:
-            raise ValueError(f"{name}: a run of two passes made fewer calls than a run of one")
-        if calls:
-            out[name] = (calls, errors)
-    return out
+def trace_passes(summary: Path) -> client.AroundPasses:
+    """Return what to run around a driver's measured passes: at its first stop,
+    attach strace to it, writing a summary to summary, and continue it; at its
+    second stop, detach strace, and continue it again."""
+
+    def around(pid: int, deadline: float) -> None:
+        client.wait_until_stopped(pid, deadline, "before its measured passes")
+        strace = subprocess.Popen(
+            [*STRACE, "--output", str(summary), "-p", str(pid)],
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert strace.stderr is not None
+        try:
+            # strace says when it has attached; continuing the driver before
+            # then would miss its first calls.
+            said = strace.stderr.readline()
+            if "attached" not in said:
+                raise RuntimeError(
+                    f"strace didn't attach to the driver: {said.strip() or 'it said nothing'}"
+                )
+            os.kill(pid, signal.SIGCONT)
+            client.wait_until_stopped(pid, deadline, "after its measured passes")
+        finally:
+            # On SIGINT strace detaches, writes the summary and exits.
+            strace.send_signal(signal.SIGINT)
+            strace.communicate()
+        os.kill(pid, signal.SIGCONT)
+
+    return around
 
 
 def describe(counts: Counts, requests: int) -> str:
@@ -191,10 +225,8 @@ def main(argv: list[str] | None = None) -> None:
         )
         for b in built:
             for s in strategies:
-                run1, counts1 = count(driver, s.name, b, 1)
-                run2, counts2 = count(driver, s.name, b, 2)
-                failure = run1.failure or run2.failure
-                counts = {} if failure else one_pass(counts1, counts2)
+                run, counts = count(driver, s.name, b)
+                failure = run.failure
                 failed |= bool(failure)
                 bench._write(
                     out,
@@ -207,14 +239,14 @@ def main(argv: list[str] | None = None) -> None:
                         "requests": b.n_requests,
                         "failure": failure,
                         "outcomes": [
-                            {"ok": o.ok, "label": o.label, "count": o.count} for o in run1.outcomes
+                            {"ok": o.ok, "label": o.label, "count": o.count} for o in run.outcomes
                         ],
                         "syscalls": {
                             name: {"calls": c, "errors": e} for name, (c, e) in counts.items()
                         },
                     },
                 )
-                outcome = ", ".join("ok" if o.ok else f"error {o.label}" for o in run1.outcomes)
+                outcome = ", ".join("ok" if o.ok else f"error {o.label}" for o in run.outcomes)
                 print(
                     f"{b.target} {b.cell} {s.name} ({outcome}): "
                     f"{failure or describe(counts, b.n_requests)}",

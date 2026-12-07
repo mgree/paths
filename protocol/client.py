@@ -17,8 +17,8 @@ import tomllib
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
-from time import monotonic
-from typing import cast
+from time import monotonic, sleep
+from typing import Callable, cast
 
 from treegen.spec import SEMANTICS, Op, Semantics
 
@@ -285,6 +285,47 @@ FIFO_WAITS = {"wait_for_partner", "fifo_open"}
 # How often, in seconds, the client looks for that wait.
 FIFO_POLL = 0.02
 
+# The flag that makes time mode stop the driver around its measured passes.
+STOP_AROUND_PASSES = "--stop-around-passes"
+
+# How often, in seconds, the client looks for a driver that has stopped.
+STOP_POLL = 0.001
+
+# What runs while a driver started with STOP_AROUND_PASSES is stopped: given
+# the driver's process ID and the run's deadline, a time.monotonic() value, it
+# must continue the driver from each of its stops.
+AroundPasses = Callable[[int, float], None]
+
+
+class NoStop(Exception):
+    """A driver started with STOP_AROUND_PASSES didn't stop when it should."""
+
+
+def wait_until_stopped(pid: int, deadline: float, when: str) -> None:
+    """Wait until the driver with process ID pid stops, as a driver started
+    with STOP_AROUND_PASSES does before its measured passes and after them.
+    pid must be a child of this process. when says which stop this is, for
+    the message, such as "before its measured passes".
+
+    Raise NoStop if the driver exits instead, or at deadline. WNOWAIT leaves
+    an exited driver for Popen to collect. A stop is reported only while the
+    driver is stopped, so once it is continued, the next call waits for the
+    next stop."""
+    while monotonic() < deadline:
+        info = os.waitid(os.P_PID, pid, os.WSTOPPED | os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if info is None:
+            sleep(STOP_POLL)
+        elif info.si_code == os.CLD_STOPPED:
+            return
+        elif info.si_code == os.CLD_EXITED:
+            raise NoStop(
+                f"the driver exited with status {info.si_status} instead of stopping {when}"
+            )
+        else:
+            name = signal.Signals(info.si_status).name
+            raise NoStop(f"the driver was killed by {name} instead of stopping {when}")
+    raise NoStop(f"the driver didn't stop {when} before the timeout")
+
 
 def _children(pid: int | str) -> list[int]:
     """Return the children of every thread of pid, as /proc numbers them."""
@@ -337,12 +378,17 @@ def invoke(
     cwd: Path,
     timeout: timedelta,
     watch_fifos: bool = False,
+    around_passes: AroundPasses | None = None,
 ) -> Run:
     """Run one driver command. Failures and crashes return Run(failure=...).
 
     With watch_fifos, the client looks in /proc every FIFO_POLL seconds for a
     thread of the driver that waits to open a FIFO, and stops the driver as
-    soon as one does, instead of waiting for the timeout."""
+    soon as one does, instead of waiting for the timeout.
+
+    around_passes, for a driver started with STOP_AROUND_PASSES, runs as soon
+    as the driver starts. If it raises an exception, the driver is killed and
+    the run fails."""
     deadline = monotonic() + timeout.total_seconds()
     with subprocess.Popen(
         [*absolute(command), mode, *args],
@@ -354,6 +400,13 @@ def invoke(
         # anything it started, which would otherwise hold its output open.
         start_new_session=True,
     ) as p:
+        if around_passes is not None:
+            try:
+                around_passes(p.pid, deadline)
+            except Exception as e:
+                os.killpg(p.pid, signal.SIGKILL)
+                _, err = p.communicate()
+                return Run(failure=str(e), stderr=_text(err))
         proc_pid = None
         while True:
             left = max(deadline - monotonic(), 0)
@@ -427,12 +480,19 @@ def time(
     *,
     cwd: Path,
     timeout: timedelta,
+    around_passes: AroundPasses | None = None,
 ) -> Run:
     """Run the time mode. A run must make exactly one measured call for each
     request in each pass, so a run whose outcomes add up to anything else is
     a driver failure. The driver warms up for at least warmup, in whole
-    passes."""
+    passes.
+
+    With around_passes, the driver stops itself just before its first
+    measured pass and just after its last, and around_passes runs while it
+    does: see invoke."""
+    flags = [STOP_AROUND_PASSES] if around_passes is not None else []
     args = [
+        *flags,
         f"{warmup.total_seconds():g}",
         str(passes),
         str(seed),
@@ -441,7 +501,7 @@ def time(
         root,
         str(requests),
     ]
-    run = invoke(command, "time", args, cwd=cwd, timeout=timeout)
+    run = invoke(command, "time", args, cwd=cwd, timeout=timeout, around_passes=around_passes)
     if run.failure:
         return run
     n = requests.read_bytes().count(b"\0")

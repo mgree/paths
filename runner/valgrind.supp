@@ -21,10 +21,12 @@
    fun:internal/runtime/cgroup.OpenCPU
 }
 
-# Go, filepath-securejoin's pathrs-lite: a handle on /proc, opened the first
-# time pathrs.Reopen needs it and kept for the life of the process. "..."
-# matches the os.OpenFile frames between, and whichever way getProcRoot
-# opened it.
+# Go, filepath-securejoin's pathrs-lite: a handle on /proc that it leaks, once
+# per process. The first time it needs /proc, getCachedProcRoot opens a handle
+# to cache, and when that handle isn't a private procfs mount with subset=pid,
+# as it can't be without the privilege to mount one, it is discarded without
+# being closed. "..." matches the os.OpenFile frames between, and whichever
+# way getProcRoot opened it.
 {
    pathrs-lite-procfs-root
    CoreError:FdNotClosed

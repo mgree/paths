@@ -7,11 +7,12 @@
 //	driver list
 //	driver once                                  <strategy> <op> <root> <path>
 //	driver race                        <seconds> <strategy> <op> <root> <path>
-//	driver time <warmup-seconds> <passes> <seed> <strategy> <op> <root> <requests>
+//	driver time [--stop-around-passes]
+//	            <warmup-seconds> <passes> <seed> <strategy> <op> <root> <requests>
 //
 // Every argument has a fixed place, and the last one is data that may begin
 // with "-", so the driver reads os.Args by position instead of using the flag
-// package.
+// package. time's one flag can only come straight after time.
 //
 // The exit status is 0 when the command ran (a strategy's errors are
 // outcomes), 2 for bad arguments, and 1 for anything else that stops the
@@ -24,6 +25,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"syscall"
 	"time"
@@ -42,9 +44,24 @@ func usage(why string) {
 usage: %[1]s list
        %[1]s once                                  <strategy> <op> <root> <path>
        %[1]s race                        <seconds> <strategy> <op> <root> <path>
-       %[1]s time <warmup-seconds> <passes> <seed> <strategy> <op> <root> <requests>
+       %[1]s time [--stop-around-passes]
+                <warmup-seconds> <passes> <seed> <strategy> <op> <root> <requests>
 `, name, why)
 	os.Exit(2)
+}
+
+// stopFlag makes time stop the driver around its measured passes, so that the
+// harness can trace them alone. It traces only the main thread, the one whose
+// thread ID is the process ID.
+const stopFlag = "--stop-around-passes"
+
+// The main goroutine runs on the main thread until init returns, and locking
+// it here keeps it there, as --stop-around-passes needs. Other modes leave it
+// free to move, as Go programs usually do.
+func init() {
+	if len(os.Args) > 2 && os.Args[1] == "time" && os.Args[2] == stopFlag {
+		runtime.LockOSThread()
+	}
 }
 
 func main() {
@@ -80,6 +97,10 @@ func main() {
 		defer c.close()
 		race(out, c, path, seconds)
 	case "time":
+		stop := len(args) > 0 && args[0] == stopFlag
+		if stop {
+			args = args[1:]
+		}
 		if len(args) != 7 {
 			usage("wrong number of arguments")
 		}
@@ -94,7 +115,7 @@ func main() {
 		}
 		c, requests := newCaller(args[3:], true)
 		defer c.close()
-		timePasses(out, c, requests, warmup, passes, seed)
+		timePasses(out, c, requests, warmup, passes, seed, stop)
 	default:
 		usage("unknown command")
 	}

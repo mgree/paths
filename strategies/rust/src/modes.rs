@@ -11,6 +11,9 @@ use std::path::Path;
 use std::process;
 use std::time::{Duration, Instant};
 
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+
 use crate::args::{Mode, Run};
 use crate::hist;
 use crate::order::SplitMix64;
@@ -59,7 +62,8 @@ pub fn run<S: Strategy>(run: &Run) {
             warmup,
             passes,
             seed,
-        } => time(&c, run.last, warmup, passes, seed),
+            stop_around_passes,
+        } => time(&c, run.last, warmup, passes, seed, stop_around_passes),
     }
 }
 
@@ -92,7 +96,19 @@ fn race<S: Strategy>(c: &Call<S>, path: &Path, seconds: Duration) {
 /// The warm-up shuffles a copy of the requests with a generator of its own,
 /// started from the seed's complement, so the measured passes make the same
 /// calls in the same order however many warm-up passes there were.
-fn time<S: Strategy>(c: &Call<S>, path: &Path, warmup: Duration, passes: u64, seed: u64) {
+///
+/// With `stop_around_passes`, the driver stops with SIGSTOP just before the
+/// first measured pass and just after the last, so that the harness can trace
+/// the measured passes alone. The process ID is read once, beforehand, so each
+/// stop is one `kill` call.
+fn time<S: Strategy>(
+    c: &Call<S>,
+    path: &Path,
+    warmup: Duration,
+    passes: u64,
+    seed: u64,
+    stop_around_passes: bool,
+) {
     // The requests stay in the one buffer the file is read into, and each
     // Path borrows its bytes from it.
     let requests = std::fs::read(path).unwrap_or_else(|e| die(&path.display().to_string(), &e));
@@ -122,6 +138,8 @@ fn time<S: Strategy>(c: &Call<S>, path: &Path, warmup: Duration, passes: u64, se
         warmup_passes += 1;
     }
     drop(warmup_order);
+    let me = stop_around_passes.then(Pid::this);
+    stop(me);
 
     // actual passes
     let mut rng = SplitMix64::new(seed);
@@ -139,6 +157,7 @@ fn time<S: Strategy>(c: &Call<S>, path: &Path, warmup: Duration, passes: u64, se
             counts.expect("time keeps histograms")[hist::bucket(ns)] += 1;
         }
     }
+    stop(me);
 
     // outcomes
     print!("{os}");
@@ -151,5 +170,12 @@ fn time<S: Strategy>(c: &Call<S>, path: &Path, warmup: Duration, passes: u64, se
                 println!("HIST {o} {} {n}", hist::lower(i));
             }
         }
+    }
+}
+
+/// Stop the driver with SIGSTOP, if `me` holds its process ID.
+fn stop(me: Option<Pid>) {
+    if let Some(me) = me {
+        kill(me, Signal::SIGSTOP).unwrap_or_else(|e| die("kill", &e.into()));
     }
 }

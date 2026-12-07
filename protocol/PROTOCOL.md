@@ -13,7 +13,8 @@ A given driver command `DRIVER` takes the following command-line arguments:
 DRIVER list
 DRIVER once                                  <strategy> <op> <root> <path>
 DRIVER race                        <seconds> <strategy> <op> <root> <path>
-DRIVER time <warmup-seconds> <passes> <seed> <strategy> <op> <root> <requests>
+DRIVER time [--stop-around-passes]
+            <warmup-seconds> <passes> <seed> <strategy> <op> <root> <requests>
 ```
 
 There are four modes:
@@ -27,6 +28,17 @@ There are four modes:
   mode is used for benchmarking. The warm-up makes whole passes only: the
   driver checks the time between passes, never inside one, so the warm-up
   lasts at least `<warmup-seconds>` and makes no passes when that is 0.
+
+  With `--stop-around-passes`, which can only come straight after `time`,
+  the driver stops itself with `SIGSTOP` just before its first measured pass
+  and again just after its last, before it writes anything, and carries on
+  when it is sent `SIGCONT`. The harness counts system calls this way: it
+  attaches strace at the first stop and detaches it at the second, so it
+  counts the measured passes alone. So that it counts nothing else:
+  + each stop is exactly one `kill(pid, SIGSTOP)` system call, with the
+    process ID read once, before the first stop;
+  + the measured passes run on the main thread, the one whose thread ID is
+    the process ID, which is the thread strace attaches to.
 
 Arguments:
 

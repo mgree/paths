@@ -7,11 +7,13 @@ protocol/PROTOCOL.md specifies.
     driver.py list
     driver.py once                                  <strategy> <op> <root> <path>
     driver.py race                        <seconds> <strategy> <op> <root> <path>
-    driver.py time <warmup-seconds> <passes> <seed> <strategy> <op> <root> <requests>
+    driver.py time [--stop-around-passes]
+                   <warmup-seconds> <passes> <seed> <strategy> <op> <root> <requests>
 
 Every argument has a fixed place, and the last one is data that may begin
 with "-" or be "--", so the driver matches sys.argv against each command's
-shape instead of using argparse.
+shape instead of using argparse. time's one flag can only come straight after
+time.
 
 The exit status is 0 when the command ran (a strategy's errors are outcomes),
 2 for bad arguments, and 1 for anything else that stops the driver.
@@ -20,6 +22,7 @@ The exit status is 0 when the command ran (a strategy's errors are outcomes),
 import errno
 import math
 import os
+import signal
 import sys
 import time
 from collections import Counter, defaultdict
@@ -38,6 +41,11 @@ STRATEGIES: dict[str, type[Strategy]] = {
 
 MASK = (1 << 64) - 1
 
+# Makes time stop the driver around its measured passes, so that the harness
+# can trace them alone. It traces only the main thread, the one whose thread
+# ID is the process ID, which is the only one this driver has.
+STOP_FLAG = "--stop-around-passes"
+
 
 def usage(why: str) -> NoReturn:
     n = os.path.basename(sys.argv[0])
@@ -46,7 +54,8 @@ def usage(why: str) -> NoReturn:
         f"usage: {n} list\n"
         f"       {n} once                                  <strategy> <op> <root> <path>\n"
         f"       {n} race                        <seconds> <strategy> <op> <root> <path>\n"
-        f"       {n} time <warmup-seconds> <passes> <seed> <strategy> <op> <root> <requests>",
+        f"       {n} time [--stop-around-passes]\n"
+        f"                <warmup-seconds> <passes> <seed> <strategy> <op> <root> <requests>",
         file=sys.stderr,
     )
     sys.exit(2)
@@ -160,12 +169,16 @@ def race(c: Caller, path: str, seconds: float) -> None:
     write_outcomes(tally)
 
 
-def time_passes(c: Caller, file: str, warmup: float, passes: int, seed: int) -> None:
+def time_passes(c: Caller, file: str, warmup: float, passes: int, seed: int, stop: bool) -> None:
     """Read the file of requests, each followed by a NUL, then make whole
     warm-up passes until warmup seconds have passed, then the measured passes.
     The warm-up shuffles a copy of the requests with a generator of its own,
     started from the seed's complement, so the measured passes make the same
-    calls in the same order however many warm-up passes there were."""
+    calls in the same order however many warm-up passes there were.
+
+    With stop, the driver stops with SIGSTOP just before the first measured
+    pass and just after the last. The process ID is read once, beforehand, so
+    each stop is one kill call."""
     data = Path(file).read_bytes()
     if not data.endswith(b"\0"):
         usage("requests must be NUL-terminated, and there must be at least one")
@@ -179,6 +192,8 @@ def time_passes(c: Caller, file: str, warmup: float, passes: int, seed: int) -> 
             c.call(r, False)  # The warm-up's outcomes aren't counted.
         warm_passes += 1
 
+    pid = os.getpid() if stop else None
+    stop_if(pid)
     rng = SplitMix64(seed)
     tally: Counter[Outcome] = Counter()
     hists: defaultdict[Outcome, Counter[int]] = defaultdict(Counter)
@@ -192,6 +207,7 @@ def time_passes(c: Caller, file: str, warmup: float, passes: int, seed: int) -> 
             total += took
             tally[o] += 1
             hists[o][bucket(took)] += 1
+    stop_if(pid)
 
     write_outcomes(tally)
     print(f"TIME {total}")
@@ -199,6 +215,12 @@ def time_passes(c: Caller, file: str, warmup: float, passes: int, seed: int) -> 
     for i, o in enumerate(tally):
         for lower, n in sorted(hists[o].items()):
             print(f"HIST {i} {lower} {n}")
+
+
+def stop_if(pid: int | None) -> None:
+    """Stop the driver with SIGSTOP, if pid is its process ID."""
+    if pid is not None:
+        os.kill(pid, signal.SIGSTOP)
 
 
 def seconds(s: str) -> float:
@@ -243,7 +265,11 @@ def main() -> None:
     # Created files get mode 0644 exactly. The built-in open takes no mode,
     # and creates files with 0666 less the umask.
     os.umask(0o022)
-    match sys.argv[1:]:
+    args = sys.argv[1:]
+    stop = args[:2] == ["time", STOP_FLAG]
+    if stop:
+        del args[1]  # so the positional arguments keep their places
+    match args:
         case ["list"]:
             for name, s in STRATEGIES.items():
                 print(f"STRATEGY {name} {s.semantics}")
@@ -261,7 +287,7 @@ def main() -> None:
                 usage("there must be at least one measured pass")
             sd = count(seed, "the seed must be a decimal integer below 2^64")
             with prepare(name, op, root, loop=True) as c:
-                time_passes(c, requests, w, p, sd)
+                time_passes(c, requests, w, p, sd, stop)
         case ["list", *_]:
             usage("list takes no arguments")
         case ["once" | "race" | "time", *_]:

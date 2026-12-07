@@ -2,8 +2,8 @@
 
 //! Parsing a command line as protocol/PROTOCOL.md specifies it. Every argument
 //! has a fixed place, and the last one, a request or a file of requests, is
-//! data: it may be empty, begin with `-`, or be `--`. So nothing is parsed as
-//! an option, which is why this doesn't use an argument-parsing library.
+//! data: it may be empty, begin with `-`, or be `--`. We don't bother with clap
+//! or even `--` because things are simple and we want raw `OsStr`s.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
@@ -20,6 +20,9 @@ pub enum Mode {
         warmup: Duration,
         passes: u64,
         seed: u64,
+        /// Stop with SIGSTOP just before the first measured pass and just
+        /// after the last, so a tracer can attach for the passes alone.
+        stop_around_passes: bool,
     },
 }
 
@@ -50,16 +53,24 @@ impl<'a> Command<'a> {
             [_, cmd, seconds, rest @ ..] if *cmd == "race" => {
                 (Mode::Race(parse_seconds(seconds)?), rest)
             }
-            [_, cmd, warmup, passes, seed, rest @ ..] if *cmd == "time" => {
+            [_, cmd, rest @ ..] if *cmd == "time" => {
+                let (stop_around_passes, rest) = match rest {
+                    [flag, rest @ ..] if *flag == "--stop-around-passes" => (true, rest),
+                    _ => (false, rest),
+                };
+                let [warmup, passes, seed, rest @ ..] = rest else {
+                    return Err("wrong number of arguments");
+                };
                 let mode = Mode::Time {
                     warmup: parse_seconds(warmup)?,
                     passes: parse_count(passes).ok_or("passes must be a decimal integer")?,
                     seed: parse_count(seed)
                         .ok_or("the seed must be a decimal integer below 2^64")?,
+                    stop_around_passes,
                 };
                 (mode, rest)
             }
-            [_, cmd, ..] if *cmd == "race" || *cmd == "time" => {
+            [_, cmd, ..] if *cmd == "race" => {
                 return Err("wrong number of arguments");
             }
             [_, _, ..] => return Err("unknown command"),

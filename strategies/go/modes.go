@@ -79,7 +79,11 @@ func race(w io.Writer, c caller, name string, d time.Duration) {
 // The warm-up shuffles a copy of the requests with a generator of its own,
 // started from the seed's complement, so the measured passes make the same
 // calls in the same order however many warm-up passes there were.
-func timePasses(w io.Writer, c caller, file string, warmup time.Duration, passes, seed uint64) {
+//
+// With stop, the driver stops with SIGSTOP just before the first measured
+// pass and just after the last. The process ID is read once, beforehand, so
+// each stop is one kill call.
+func timePasses(w io.Writer, c caller, file string, warmup time.Duration, passes, seed uint64, stop bool) {
 	data, err := os.ReadFile(file)
 	if err != nil {
 		log.Fatal(err)
@@ -100,6 +104,11 @@ func timePasses(w io.Writer, c caller, file string, warmup time.Duration, passes
 		}
 	}
 
+	pid := 0
+	if stop {
+		pid = syscall.Getpid()
+	}
+	stopIf(pid)
 	rng := splitMix64(seed)
 	t := newTally(true)
 	var total time.Duration
@@ -113,9 +122,19 @@ func timePasses(w io.Writer, c caller, file string, warmup time.Duration, passes
 			t.add(o).hist[bucket(uint64(took))]++
 		}
 	}
+	stopIf(pid)
 
 	t.writeOutcomes(w)
 	fmt.Fprintf(w, "TIME %d\n", total.Nanoseconds())
 	fmt.Fprintf(w, "WARMUP %d\n", warmPasses)
 	t.writeHists(w)
+}
+
+// stopIf stops the driver with SIGSTOP, if pid is its process ID, not 0.
+func stopIf(pid int) {
+	if pid != 0 {
+		if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+			log.Fatal(err)
+		}
+	}
 }
