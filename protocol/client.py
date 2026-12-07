@@ -42,6 +42,17 @@ PLATFORMS = (
 )
 
 
+def environment() -> dict[str, str]:
+    """Return the environment that drivers and their builds run in: this
+    process's, with the directory of the Python running it first on PATH. The
+    Python driver, and the build that installs its packages, run on the first
+    python3 on PATH, so they get the same Python, and the same packages, as the
+    harness and the runner. That holds even under sudo, which replaces PATH
+    with its own, as tools/benchmode run is started."""
+    path = os.environ.get("PATH", os.defpath)
+    return {**os.environ, "PATH": f"{Path(sys.executable).parent}{os.pathsep}{path}"}
+
+
 class ProtocolError(Exception):
     """A driver printed something the protocol does not allow."""
 
@@ -103,7 +114,12 @@ def run_build(command: list[str] | tuple[str, ...]) -> None:
     raise BuildError with everything it printed, so the compiler's messages
     aren't lost."""
     r = subprocess.run(
-        command, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        command,
+        cwd=REPO,
+        env=environment(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
     )
     if r.returncode != 0:
         raise BuildError(f"{' '.join(command)} failed (exit status {r.returncode}):\n{r.stdout}")
@@ -263,6 +279,7 @@ def list_strategies(
 ) -> list[StrategyInfo]:
     r = subprocess.run(
         [*absolute(command), "list"],
+        env=environment(),
         capture_output=True,
         text=True,
         timeout=timeout.total_seconds(),
@@ -392,6 +409,7 @@ def invoke(
     deadline = monotonic() + timeout.total_seconds()
     with subprocess.Popen(
         [*absolute(command), mode, *args],
+        env=environment(),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
