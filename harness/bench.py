@@ -1,5 +1,5 @@
-"""This module times every strategy on the cells of the benchmark's sweeps, and
-writes the results to a JSONL file. One invocation is a session, and writes
+"""This module times every driver's strategies on the cells of the benchmark's
+sweeps, and writes the results to a JSONL file. One invocation is a session, and writes
 one file. sweeps.toml lists the sweeps: each changes one setting of a baseline
 cell, the depth of the requests or their working set. A session makes several
 runs of each strategy on each cell and target, and each run is one driver
@@ -24,8 +24,8 @@ of different strategies sees the same sequence of requests. The runs happen
 one at a time, so no two drivers compete for a core, its caches, or the
 directories they all walk. The harness pins itself, and so every driver, to
 one CPU, and leaves that CPU's hyperthread sibling idle. It runs the first run
-of every strategy, then the second of every strategy, and so on, so a slow
-drift in the machine is spread over all the strategies instead of landing on
+of every driver's every strategy, then the second of each, and so on, so a
+slow drift in the machine is spread over all of them instead of landing on
 one.
 
 Before timing anything, the session builds one tree for each depth on each
@@ -58,6 +58,7 @@ from typing import TextIO
 from common.progress import Progress
 from harness import system
 from protocol import client
+from runner import records
 from treegen import forest
 from treegen.build import DIR_FLAGS, build_fixture, free_name, open_dir, opened, working_dir
 from treegen.spec import Expect, Fixture, Request, Tree, all_fixtures
@@ -187,45 +188,46 @@ def find_check(commit: str) -> Path | None:
     return None
 
 
-def read_check(path: Path, driver: str) -> tuple[dict, dict[tuple[str, str], dict]]:
+def read_check(path: Path) -> tuple[dict, dict[tuple[str, str, str], records.Result]]:
     """Return a record of the correctness results in path for the header, and
-    each of driver's results there under the plain root shape, by strategy and
+    each result there under the plain root shape, by driver, strategy and
     fixture."""
-    lines = path.read_text().splitlines()
-    header = json.loads(lines[0])
+    header, results = records.load(path)
     record = {
         "file": str(path),
         "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         "commit": header["commit"],
         "dirty": header["dirty"],
     }
-    results = {}
-    for line in lines[1:]:
-        r = json.loads(line)
-        if r["driver"] == driver and r["root_shape"] == "plain":
-            results[r["strategy"], r["fixture"]] = r
-    return record, results
+    plain = {
+        (r.driver, r.strategy, r.fixture): r
+        for r in results
+        if r.root_shape is records.RootShape.PLAIN
+    }
+    return record, plain
 
 
 def failing(
-    cells: list[Cell], strategies: list[client.StrategyInfo], results: dict
-) -> dict[Cell, dict[str, str]]:
-    """Return, for each cell, the strategies that fail its correctness fixture,
-    with why. Stop the session if the results don't cover a strategy and a
-    fixture a cell needs."""
-    out: dict[Cell, dict[str, str]] = {}
+    cells: list[Cell],
+    strategies: dict[str, list[client.StrategyInfo]],
+    results: dict[tuple[str, str, str], records.Result],
+) -> dict[Cell, dict[str, dict[str, str]]]:
+    """Return, for each cell and driver, the driver's strategies that fail the
+    cell's correctness fixture, with why. Stop the session if the results
+    don't cover a strategy and a fixture a cell needs."""
+    out: dict[Cell, dict[str, dict[str, str]]] = {}
     missing = []
     for c in cells:
-        out[c] = {}
+        out[c] = {d: {} for d in strategies}
         if c.fixture is None:
             continue
-        for s in strategies:
-            r = results.get((s.name, c.fixture))
-            if r is None:
-                missing.append(f"{s.name} on {c.fixture}")
-            # A verdict of "." is a pass: see runner/check.py's Verdict.
-            elif r["verdict"] != ".":
-                out[c][s.name] = f"{c.fixture} ({r['reason']})"
+        for d, ss in strategies.items():
+            for s in ss:
+                r = results.get((d, s.name, c.fixture))
+                if r is None:
+                    missing.append(f"{d}/{s.name} on {c.fixture}")
+                elif r.verdict is not records.Verdict.PASSED:
+                    out[c][d][s.name] = f"{c.fixture} ({r.reason})"
     if missing:
         raise SystemExit(f"The correctness results have no verdict for {', '.join(missing)}.")
     return out
@@ -391,39 +393,42 @@ def build_trees(
 
 
 def check(
-    driver: client.Driver,
-    strategies: dict[Cell, list[client.StrategyInfo]],
+    drivers: list[client.Driver],
+    strategies: dict[Cell, dict[str, list[client.StrategyInfo]]],
     built: list[Built],
 ) -> list[str]:
-    """Make one call with each of a cell's strategies on each cell and target,
-    using the binary that will be timed. Return a line for each call that
-    didn't open the file."""
+    """Make one call with each driver's strategies that a cell names on each
+    cell and target, using the binary that will be timed. Return a line for
+    each call that didn't open the file."""
     failed = []
     for b in built:
-        for s in strategies[b.cell]:
-            run = client.once(
-                driver.command, s.name, "read", b.root, b.request, cwd=b.cwd, timeout=ONCE_TIMEOUT
-            )
-            where = f"{b.target} {b.cell} {s.name}"
-            if run.failure:
-                failed.append(f"{where}: {run.failure}")
-            elif [(o.ok, o.dev, o.ino) for o in run.outcomes] != [(True, *b.expected)]:
-                failed.append(f"{where}: reached {run.outcomes}, not {b.expected}")
+        for d in drivers:
+            for s in strategies[b.cell][d.name]:
+                run = client.once(
+                    d.command, s.name, "read", b.root, b.request, cwd=b.cwd, timeout=ONCE_TIMEOUT
+                )
+                where = f"{b.target} {b.cell} {d.name}/{s.name}"
+                if run.failure:
+                    failed.append(f"{where}: {run.failure}")
+                elif [(o.ok, o.dev, o.ino) for o in run.outcomes] != [(True, *b.expected)]:
+                    failed.append(f"{where}: reached {run.outcomes}, not {b.expected}")
     return failed
 
 
 def bench(
-    driver: client.Driver,
-    strategies: dict[Cell, list[client.StrategyInfo]],
+    drivers: list[client.Driver],
+    strategies: dict[str, list[client.StrategyInfo]],
     built: list[Built],
     runs: int,
     calls: int,
     cpu: int,
     out: TextIO,
 ) -> None:
-    """Time each of a cell's strategies on each cell and target, and write a
+    """Time each driver's strategies on each cell and target, and write a
     record for each run. Each run makes at least calls measured calls. cpu is
-    the CPU the runs are pinned to."""
+    the CPU the runs are pinned to. Run n of every driver's every strategy
+    comes before run n + 1 of any, so a slow drift in the machine is spread
+    over all of them."""
     for t in built:
         passes = max(1, math.ceil(calls / t.n_requests))
         # The warm-up can run one pass past WARMUP, since it stops only
@@ -431,68 +436,82 @@ def bench(
         made = (passes + 1) * t.n_requests
         timeout = WARMUP + made * TIMEOUT_PER_CALL + TIMEOUT_MARGIN
         for n in range(1, runs + 1):
-            for s in strategies[t.cell]:
-                # A run during which the firmware changed the CPU's guaranteed
-                # frequency mixes two speeds, so it is thrown away and made
-                # again, up to TRIES times.
-                discarded = 0
-                before: dict = {}
-                after: dict = {}
-                while discarded < TRIES:
-                    before = conditions(cpu)
-                    run = client.time(
-                        driver.command, WARMUP, passes, n, s.name, "read", t.root,
-                        t.requests, cwd=t.cwd, timeout=timeout,
-                    )  # fmt: skip
-                    after = conditions(cpu)
-                    if before["base_khz"] == after["base_khz"]:
-                        break
-                    discarded += 1
+            for d in drivers:
+                for s in strategies[d.name]:
+                    run, discarded, before, after = _timed_run(d, s, t, n, passes, timeout, cpu)
+                    _write(
+                        out,
+                        {
+                            "kind": "run",
+                            "driver": d.name,
+                            "target": t.target,
+                            "cell": asdict(t.cell),
+                            "strategy": s.name,
+                            "semantics": s.semantics,
+                            "run": n,
+                            "seed": n,
+                            "requests": t.n_requests,
+                            "warmup_passes": run.warmup_passes,
+                            "passes": passes,
+                            "discarded": discarded,
+                            "failure": run.failure,
+                            "outcomes": [
+                                {
+                                    "ok": o.ok,
+                                    "label": o.label,
+                                    "count": o.count,
+                                    "hist": [list(b) for b in o.hist],
+                                }
+                                for o in run.outcomes
+                            ],
+                            "time_ns": run.time_ns,
+                            "before": before,
+                            "after": after,
+                        },
+                    )
+                    made = sum(o.count for o in run.outcomes)
+                    mean = f"{run.time_ns / made:.0f} ns mean" if made and run.time_ns else ""
                     print(
-                        f"{t.target} {t.cell} run {n} {s.name}: guaranteed frequency changed from "
-                        f"{before['base_khz']} to {after['base_khz']} kHz; running it again",
+                        f"{t.target} {t.cell} run {n} {d.name}/{s.name}: "
+                        f"{run.failure or f'{made} calls, {mean}'}",
                         file=sys.stderr,
                     )
-                else:
-                    run = client.Run(
-                        failure=f"the guaranteed frequency changed during all {TRIES} tries"
-                    )
-                _write(
-                    out,
-                    {
-                        "kind": "run",
-                        "target": t.target,
-                        "cell": asdict(t.cell),
-                        "strategy": s.name,
-                        "semantics": s.semantics,
-                        "run": n,
-                        "seed": n,
-                        "requests": t.n_requests,
-                        "warmup_passes": run.warmup_passes,
-                        "passes": passes,
-                        "discarded": discarded,
-                        "failure": run.failure,
-                        "outcomes": [
-                            {
-                                "ok": o.ok,
-                                "label": o.label,
-                                "count": o.count,
-                                "hist": [list(b) for b in o.hist],
-                            }
-                            for o in run.outcomes
-                        ],
-                        "time_ns": run.time_ns,
-                        "before": before,
-                        "after": after,
-                    },
-                )
-                made = sum(o.count for o in run.outcomes)
-                mean = f"{run.time_ns / made:.0f} ns mean" if made and run.time_ns else ""
-                print(
-                    f"{t.target} {t.cell} run {n} {s.name}: "
-                    f"{run.failure or f'{made} calls, {mean}'}",
-                    file=sys.stderr,
-                )
+
+
+def _timed_run(
+    driver: client.Driver,
+    s: client.StrategyInfo,
+    t: Built,
+    n: int,
+    passes: int,
+    timeout: timedelta,
+    cpu: int,
+) -> tuple[client.Run, int, dict, dict]:
+    """Make run n of strategy s on t. Return the run, how many tries were
+    thrown away, and the CPU's conditions before and after the run that was
+    kept. A run during which the firmware changed the CPU's guaranteed
+    frequency mixes two speeds, so it is thrown away and made again, up to
+    TRIES times."""
+    discarded = 0
+    before: dict = {}
+    after: dict = {}
+    while discarded < TRIES:
+        before = conditions(cpu)
+        run = client.time(
+            driver.command, WARMUP, passes, n, s.name, "read", t.root, t.requests,
+            cwd=t.cwd, timeout=timeout,
+        )  # fmt: skip
+        after = conditions(cpu)
+        if before["base_khz"] == after["base_khz"]:
+            return run, discarded, before, after
+        discarded += 1
+        print(
+            f"{t.target} {t.cell} run {n} {driver.name}/{s.name}: guaranteed frequency changed "
+            f"from {before['base_khz']} to {after['base_khz']} kHz; running it again",
+            file=sys.stderr,
+        )
+    failure = f"the guaranteed frequency changed during all {TRIES} tries"
+    return client.Run(failure=failure), discarded, before, after
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -503,7 +522,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--runs", type=int, default=3, help="runs per strategy, cell and target")
     p.add_argument("--seed", type=int, default=1, help="the seed the trees are built from")
     p.add_argument("--sweeps", type=Path, default=SWEEPS, help="the sweeps to time")
-    p.add_argument("--driver", default="c", help="the driver to time (default: c)")
+    p.add_argument(
+        "--driver", action="append", help="time only this driver (repeatable; default: all)"
+    )
     p.add_argument(
         "--check",
         type=Path,
@@ -520,7 +541,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument(
         "--out", type=Path, help="results file (default: results/raw/bench-<time>.jsonl)"
     )
-    p.add_argument("--no-build", action="store_true", help="do not build the driver first")
+    p.add_argument("--no-build", action="store_true", help="do not build the drivers first")
     args = p.parse_args(argv)
 
     # One time for the whole run: it names the file and goes in the header.
@@ -528,20 +549,26 @@ def main(argv: list[str] | None = None) -> None:
     machine = system.require_bench_mode(args.unpinned)
     pinned_to = pin_to_one_cpu()
 
-    drivers = {d.name: d for d in client.load_drivers() if d.runs_here()}
-    if args.driver not in drivers:
-        p.error(f"no driver {args.driver!r} runs here (known: {', '.join(sorted(drivers))})")
-    driver = drivers[args.driver]
-    if not args.no_build:
-        client.build(driver)
-    offered = client.list_strategies(driver.command)
-    names = {s.name for s in offered}
-    unknown = sorted(set(args.strategy or ()) - names)
+    here = {d.name: d for d in client.load_drivers() if d.runs_here()}
+    unknown = sorted(set(args.driver or ()) - set(here))
     if unknown:
-        p.error(f"unknown strategy: {', '.join(unknown)}")
-    strategies = [
-        s for s in offered if not s.unavailable and (not args.strategy or s.name in args.strategy)
-    ]
+        p.error(f"no driver {', '.join(unknown)} runs here (known: {', '.join(sorted(here))})")
+    drivers = [d for name, d in here.items() if not args.driver or name in args.driver]
+    offered: dict[str, list[client.StrategyInfo]] = {}
+    for d in drivers:
+        if not args.no_build:
+            client.build(d)
+        offered[d.name] = client.list_strategies(d.command)
+    unknown = sorted(set(args.strategy or ()) - {s.name for ss in offered.values() for s in ss})
+    if unknown:
+        p.error(f"no driver offers strategy {', '.join(unknown)}")
+    strategies = {
+        d.name: [
+            s for s in offered[d.name]
+            if not s.unavailable and (not args.strategy or s.name in args.strategy)
+        ]
+        for d in drivers
+    }  # fmt: skip
     targets = args.target or list(TARGETS)
     sweeps = load_sweeps(args.sweeps)
     # Every cell once, in the order the sweeps first list it, with the sweeps
@@ -558,7 +585,7 @@ def main(argv: list[str] | None = None) -> None:
     # fail it get the outcome the results report, which the session times too.
     commit = _git("rev-parse", "HEAD")
     correctness = None
-    fails: dict[Cell, dict[str, str]] = {c: {} for c in cells}
+    fails: dict[Cell, dict[str, dict[str, str]]] = {c: {d.name: {} for d in drivers} for c in cells}
     if any(c.fixture for c in cells):
         path = args.check or find_check(commit)
         if path is None:
@@ -567,10 +594,13 @@ def main(argv: list[str] | None = None) -> None:
                 "so the harness can't tell which strategies fail each cell's fixture. Commit, "
                 "then run 'python -m runner.check', or name a results file with --check."
             )
-        correctness, results = read_check(path, driver.name)
+        correctness, results = read_check(path)
         correctness["named"] = args.check is not None
         fails = failing(cells, strategies, results)
-    passing = {c: [s for s in strategies if s.name not in fails[c]] for c in cells}
+    passing = {
+        c: {d: [s for s in ss if s.name not in fails[c][d]] for d, ss in strategies.items()}
+        for c in cells
+    }
 
     stamp = started.replace("-", "").replace(":", "")
     out_path = args.out or RESULTS / f"bench-{stamp}.jsonl"
@@ -580,7 +610,7 @@ def main(argv: list[str] | None = None) -> None:
         # Every strategy that passes a cell's fixture must open the file on the
         # cell's tree. If one doesn't, stop before timing anything, and write
         # no results file.
-        failed = check(driver, passing, built)
+        failed = check(drivers, passing, built)
         if failed:
             for line in failed:
                 print(line, file=sys.stderr)
@@ -598,15 +628,23 @@ def main(argv: list[str] | None = None) -> None:
                 "dirty": bool(_git("status", "--porcelain")),
                 "machine": machine,
                 "pinned_to": pinned_to,
-                "driver": _driver_record(driver),
-                "unavailable": {s.name: s.unavailable for s in offered if s.unavailable},
-                "how": {s.name: s.how for s in offered if s.how},
+                "drivers": [
+                    {
+                        "name": d.name,
+                        **_driver_record(d),
+                        "strategies": [s.name for s in strategies[d.name]],
+                        "unavailable": {
+                            s.name: s.unavailable for s in offered[d.name] if s.unavailable
+                        },
+                        "how": {s.name: s.how for s in offered[d.name] if s.how},
+                    }
+                    for d in drivers
+                ],
                 "options": {
                     "runs": args.runs,
                     "calls": args.calls,
                     "warmup_s": WARMUP.total_seconds(),
                     "targets": targets,
-                    "strategies": [s.name for s in strategies],
                     "seed": args.seed,
                     "bytes_per_dentry": BYTES_PER_DENTRY,
                 },
@@ -619,8 +657,7 @@ def main(argv: list[str] | None = None) -> None:
                 "sweeps": {name: [asdict(c) for c in cs] for name, cs in sweeps.items()},
             },
         )
-        every = {c: strategies for c in cells}
-        bench(driver, every, built, args.runs, args.calls, pinned_to["cpu"], out)
+        bench(drivers, strategies, built, args.runs, args.calls, pinned_to["cpu"], out)
         _write(out, {"kind": "end", "finished": system.utc_now()})
     print(out_path)
 

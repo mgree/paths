@@ -103,21 +103,21 @@ def family(strategy: str) -> tuple[str, str]:
     return strategy, "beneath"
 
 
-def rows(records: list[dict]) -> list[dict]:
-    """Return a row for each target, cell and strategy in a session: its
-    settings, its family, whether its calls open the file or fail the cell's
-    fixture, its P50, P99, slowest call and geometric mean over all its runs,
-    and the histogram they come from."""
+def rows(records: list[dict], driver: str) -> list[dict]:
+    """Return a row for each of driver's strategies on each target and cell in
+    a session: its settings, its family, whether its calls open the file or
+    fail the cell's fixture, its P50, P99, slowest call and geometric mean over
+    all its runs, and the histogram they come from."""
     header = records[0]
     cells = {cell_name(c): c for c in header["cells"]}
     groups: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
     for r in records:
-        if r["kind"] == "run":
+        if r["kind"] == "run" and r["driver"] == driver:
             groups[r["target"], cell_name(r["cell"]), r["strategy"]].append(r)
     out = []
     for (target, name, strategy), runs in groups.items():
         cell = cells[name]
-        ok = strategy not in cell["fails"]
+        ok = strategy not in cell["fails"][driver]
         hist = merged(runs, ok)
         (p50, _), (p99, _), (slowest, _) = figures(hist)
         fam, semantics = family(strategy)
@@ -1280,15 +1280,15 @@ def time_against_calls(
     )
 
 
-def counted_driver(counts_header: dict, driver: dict) -> dict | None:
-    """Return the entry in a harness.syscalls header for the driver a bench
-    session's header describes, the one with the same command, or None."""
-    return next((d for d in counts_header["drivers"] if d["command"] == driver["command"]), None)
+def entry(header: dict, driver: str) -> dict | None:
+    """Return driver's entry in the header of a session of harness.bench or
+    harness.syscalls, or None if the session didn't run it."""
+    return next((d for d in header["drivers"] if d["name"] == driver), None)
 
 
-def find_counts(header: dict) -> Path | None:
-    """Return the newest finished file of counts made with the same driver
-    binary as the session whose header this is, or None."""
+def find_counts(driver: dict) -> Path | None:
+    """Return the newest finished file of counts made with the same binary as
+    driver, an entry in a bench session's header, or None."""
     files = sorted(
         (f for d in COUNTS_DIRS for f in d.glob("syscalls-*.jsonl")),
         key=lambda f: f.name,
@@ -1298,8 +1298,8 @@ def find_counts(header: dict) -> Path | None:
         lines = f.read_text().splitlines()
         if not lines or json.loads(lines[-1])["kind"] != "end":
             continue
-        entry = counted_driver(json.loads(lines[0]), header["driver"])
-        if entry is not None and entry["sha256"] == header["driver"]["sha256"]:
+        counted = entry(json.loads(lines[0]), driver["name"])
+        if counted is not None and counted["sha256"] == driver["sha256"]:
             return f
     return None
 
@@ -1395,6 +1395,12 @@ def main(argv: list[str] | None = None) -> None:
         type=Path,
         help="counts from harness.syscalls (default: the newest from the same driver binary)",
     )
+    p.add_argument(
+        "--driver",
+        default="c",
+        help="the driver to draw (default: c); the figures compare strategies with C's families,"
+        " such as string-concat, so only C's draw for now",
+    )
     p.add_argument("--out", type=Path, default=OUT, help=f"where to write them (default {OUT})")
     args = p.parse_args(argv)
     if args.session is None:
@@ -1412,7 +1418,10 @@ def main(argv: list[str] | None = None) -> None:
             f"{args.session} doesn't qualify, so it has no figures:\n"
             + "\n".join(f"  {why}" for why in found)
         )
-    data = rows(records)
+    timed = entry(records[0], args.driver)
+    if timed is None:
+        raise SystemExit(f"{args.session} has no runs of the {args.driver} driver.")
+    data = rows(records, args.driver)
     sources = {
         "session": str(args.session),
         "correctness results": find_correctness(records[0]),
@@ -1421,24 +1430,22 @@ def main(argv: list[str] | None = None) -> None:
     for name, draw in FIGURES.items():
         charts[name] = partial(draw, data)
         if name == "depth-scaling":
-            counts_file = args.syscalls or find_counts(records[0])
+            counts_file = args.syscalls or find_counts(timed)
             if counts_file is None:
                 sources["system-call counts"] = "none from this session's driver binary"
                 continue
             sources["system-call counts"] = str(counts_file)
             counts = [json.loads(line) for line in counts_file.read_text().splitlines()]
-            entry = counted_driver(counts[0], records[0]["driver"])
-            if entry is None:
-                print(f"{counts_file} has no counts for the session's driver.", file=sys.stderr)
+            counted = entry(counts[0], args.driver)
+            if counted is None:
+                print(f"{counts_file} has no counts for the {args.driver} driver.", file=sys.stderr)
                 continue
-            if entry["sha256"] != records[0]["driver"]["sha256"]:
+            if counted["sha256"] != timed["sha256"]:
                 print(
                     f"{counts_file} comes from a different driver binary than the session.",
                     file=sys.stderr,
                 )
-            charts["syscalls"] = partial(
-                time_against_calls, data, count_rows(counts, entry["name"])
-            )
+            charts["syscalls"] = partial(time_against_calls, data, count_rows(counts, args.driver))
     # The names are right-aligned, so the paths after them line up.
     width = max(len(what) for what in sources) + 1
     for what, where in sources.items():

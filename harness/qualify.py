@@ -3,9 +3,9 @@ can, describes its times.
 
 A session is one invocation of harness.bench, and it writes one results
 file. A run is one driver process within it: a warm-up, then a measured
-stretch. A session makes several runs of each cell (a strategy on a target),
-each a fresh process on the same tree. This module looks at one session on
-its own. It doesn't compare sessions with each other.
+stretch. A session makes several runs of each cell (a driver's strategy on a
+target), each a fresh process on the same tree. This module looks at one
+session on its own. It doesn't compare sessions with each other.
 
 A session qualifies when all of these hold:
 
@@ -107,6 +107,11 @@ def cell_name(cell: dict) -> str:
     return name + (f", {cell['names']}-byte names" if cell["names"] else "")
 
 
+def driver_strategy(run: dict) -> str:
+    """Return the name of a run's strategy, after its driver's."""
+    return f"{run['driver']}/{run['strategy']}"
+
+
 def problems(records: list[dict]) -> list[str]:
     """Return every reason the session can't be used. The session qualifies
     if there are none."""
@@ -131,14 +136,15 @@ def problems(records: list[dict]) -> list[str]:
     options = header["options"]
     made = defaultdict(set)
     for r in runs:
-        made[r["target"], cell_name(r["cell"]), r["strategy"]].add(r["run"])
+        made[r["target"], cell_name(r["cell"]), driver_strategy(r)].add(r["run"])
     cells = [cell_name(c) for c in header["cells"]]
     # The strategies that fail each cell's correctness fixture. Their calls are
     # expected to fail, so their errors aren't problems.
     fails = {cell_name(c): c["fails"] for c in header["cells"]}
+    strategies = [f"{d['name']}/{s}" for d in header["drivers"] for s in d["strategies"]]
     for target in options["targets"]:
         for cell in cells:
-            for strategy in options["strategies"]:
+            for strategy in strategies:
                 missing = set(range(1, options["runs"] + 1)) - made[target, cell, strategy]
                 if missing:
                     numbers = ", ".join(map(str, sorted(missing)))
@@ -150,12 +156,12 @@ def problems(records: list[dict]) -> list[str]:
 
     frequencies = set()
     for r in runs:
-        where = f"{r['target']} {cell_name(r['cell'])} run {r['run']} {r['strategy']}"
+        where = f"{r['target']} {cell_name(r['cell'])} run {r['run']} {driver_strategy(r)}"
         if r["failure"]:
             found.append(f"{where}: failed: {r['failure']}")
             continue
         errors = [o for o in r["outcomes"] if not o["ok"]]
-        if errors and r["strategy"] not in fails[cell_name(r["cell"])]:
+        if errors and r["strategy"] not in fails[cell_name(r["cell"])][r["driver"]]:
             found.append(
                 f"{where}: {sum(o['count'] for o in errors)} calls failed "
                 f"({', '.join(o['label'] for o in errors)})"
@@ -301,7 +307,7 @@ def describe(header: dict, runs: list[dict], each_run: bool, colored: bool) -> N
     for each target and cell."""
     blocks: dict[tuple[str, str], dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
     for r in runs:
-        blocks[r["target"], cell_name(r["cell"])][r["strategy"]].append(r)
+        blocks[r["target"], cell_name(r["cell"])][driver_strategy(r)].append(r)
     targets = list(dict.fromkeys(target for target, _ in blocks))
     heads = " ".join(f"{h:>6} {'':6}" for h in ("p50 ns", "p99 ns", "max ns"))
     print(paint(f"{'strategy':22} {heads}".rstrip(), colored, bold=True))
@@ -325,7 +331,10 @@ def describe(header: dict, runs: list[dict], each_run: bool, colored: bool) -> N
                 rows = blocks.get((target, cell_name(c)))
                 if rows:
                     title = f"{target}, {label}, {c['entries']:,} entries"
-                    print_block(title, rows, each_run, colored, c["fails"])
+                    fails = {
+                        f"{d}/{s}": why for d, ss in c["fails"].items() for s, why in ss.items()
+                    }
+                    print_block(title, rows, each_run, colored, fails)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -351,12 +360,14 @@ def main(argv: list[str] | None = None) -> None:
     mhz = (base_khz(runs[0]) or 0) // 1000
     cells = len({cell_name(r["cell"]) for r in runs})
     targets = len({r["target"] for r in runs})
-    strategies = len({r["strategy"] for r in runs})
+    strategies = len({driver_strategy(r) for r in runs})
+    drivers = len({r["driver"] for r in runs})
     discarded = sum(r["discarded"] for r in runs)
     print(args.results.name)
     print(
         f"This session qualifies: {mhz} MHz, {plural(header['options']['runs'], 'run')} of "
-        f"{plural(strategies, 'strategy', 'strategies')} on {plural(cells, 'cell')} "
+        f"{plural(strategies, 'strategy', 'strategies')} from {plural(drivers, 'driver')} "
+        f"on {plural(cells, 'cell')} "
         f"and {plural(targets, 'target')}, "
         f"started {header['started']}"
         + (f", {plural(discarded, 'try', 'tries')} discarded" if discarded else "")
