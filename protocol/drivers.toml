@@ -16,9 +16,15 @@ platforms = ["linux"]
 # The second build is for the runner's valgrind mode: the valgrind tag makes
 # the runtime tell valgrind where each goroutine's stack is, and without it
 # valgrind often can't say where a descriptor was opened.
+# -buildvcs=false stops Go from recording whether the git tree has
+# uncommitted changes. Without it, a new results file changes the binary, and
+# the figures can no longer match a syscalls session to a bench session.
 build = [
-    ["go", "build", "-C", "strategies/go", "-o", "build/driver", "."],
-    ["go", "build", "-C", "strategies/go", "-tags=valgrind", "-o", "build/driver-valgrind", "."],
+    ["go", "build", "-C", "strategies/go", "-buildvcs=false", "-o", "build/driver", "."],
+    [
+        "go", "build", "-C", "strategies/go", "-buildvcs=false", "-tags=valgrind",
+        "-o", "build/driver-valgrind", ".",
+    ],
 ]
 command = ["strategies/go/build/driver"]  # serves correctness runs too
 platforms = ["linux"]
