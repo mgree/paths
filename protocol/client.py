@@ -47,8 +47,8 @@ def environment() -> dict[str, str]:
     process's, with the directory of the Python running it first on PATH. The
     Python driver, and the build that installs its packages, run on the first
     python3 on PATH, so they get the same Python, and the same packages, as the
-    harness and the runner. That holds even under sudo, which replaces PATH
-    with its own, as tools/benchmode run is started."""
+    harness and the runner. That holds whatever is on PATH, even when the
+    venv isn't activated, or under sudo, which replaces PATH with its own."""
     path = os.environ.get("PATH", os.defpath)
     return {**os.environ, "PATH": f"{Path(sys.executable).parent}{os.pathsep}{path}"}
 

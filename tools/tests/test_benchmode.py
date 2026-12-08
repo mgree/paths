@@ -4,6 +4,7 @@ benchmode chooses the CPUs to set aside; only a real run shows that on, run and
 off work."""
 
 import os
+import pwd
 import re
 import subprocess
 from pathlib import Path
@@ -116,3 +117,40 @@ def test_an_unreadable_cpu_list_is_an_error(tmp_path, cpus):
     r = benchmode(tmp_path, f"{BOOT} rcu_nocbs={cpus}", "on")
     assert r.returncode == 1
     assert "cannot read CPU list" in r.stderr
+
+
+def fake_sudo(tmp_path: Path) -> Path:
+    """A directory holding a sudo that prints its arguments, one per line,
+    instead of running them."""
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    sudo = bin_ / "sudo"
+    sudo.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    sudo.chmod(0o755)
+    return bin_
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="benchmode runs itself with sudo only without root")
+def test_without_root_run_passes_its_path_through_sudo(tmp_path):
+    """sudo replaces PATH, so run passes along the PATH it was started with,
+    and CMD finds what it would find without benchmode."""
+    path = f"{fake_sudo(tmp_path)}:/usr/bin:/bin:/home/someone/.cargo/bin"
+    r = subprocess.run(
+        [str(BENCHMODE), "run", "--", "make", "x"],
+        env={**os.environ, "PATH": path},
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, r.stderr
+    args = r.stdout.splitlines()
+    assert args[args.index("--path") + 1] == path
+    assert args[-3:] == ["--", "make", "x"]
+
+
+def test_run_gives_cmd_the_users_home_and_the_path_passed(tmp_path):
+    """CMD gets the home directory of the user it runs as, not root's, which
+    sudo sets, and the PATH run was given."""
+    r = benchmode(tmp_path, f"{BOOT} rcu_nocbs=4,5", "run", "--path", "/a:/b", "--", "make")
+    assert r.returncode == 0, r.stderr
+    assert f"env HOME={pwd.getpwuid(os.getuid()).pw_dir} " in r.stdout
+    assert r.stdout.rstrip().endswith("PATH=/a:/b make")

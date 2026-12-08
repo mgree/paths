@@ -3,11 +3,14 @@
 #
 # benchmode readies this machine for benchmarks, and puts it back afterward.
 #
-#   sudo tools/benchmode on             tune the machine and set CPUs aside
-#   sudo tools/benchmode run -- CMD...  run CMD as you, on the set-aside CPUs
-#   sudo tools/benchmode off            undo everything on did
+#   tools/benchmode on             tune the machine and set CPUs aside
+#   tools/benchmode run -- CMD...  run CMD as you, on the set-aside CPUs
+#   tools/benchmode off            undo everything on did
 #   tools/benchmode --dry-run on|off|run ...
-#                                       check, and print what would be done
+#                                  check, and print what would be done
+#
+# Started without root, benchmode runs itself again with sudo, which asks for
+# a password if it needs one. Starting it with sudo works too.
 #
 # The CPUs to set aside are the ones the kernel command line names in
 # rcu_nocbs=, so the choice is written down in one place, at boot. on then:
@@ -23,6 +26,12 @@
 # nothing that needs undoing. off kills any process left in the cgroup before
 # it removes it.
 #
+# CMD gets the HOME, USER and LOGNAME of the user who ran sudo, in place of
+# root's, which sudo sets. sudo also replaces PATH with its secure_path, so
+# when benchmode runs itself with sudo, it passes the PATH it was started with
+# as run --path, and CMD finds the same programs it would without benchmode,
+# such as cargo in ~/.cargo/bin. Started with sudo, run has only sudo's PATH.
+#
 # --dry-run needs no root. It does all the parsing and checking, then prints
 # each command and file write instead of making it. BENCHMODE_CMDLINE and
 # BENCHMODE_SYS name a kernel command line file and a /sys tree to read in
@@ -37,6 +46,7 @@ CGROUP_ROOT=$SYS/fs/cgroup
 CGROUP=$CGROUP_ROOT/paths-bench
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PYTHON=${PYTHON:-$REPO/.venv/bin/python}
+SELF=$REPO/tools/benchmode
 DRY_RUN=0
 
 die() {
@@ -49,7 +59,7 @@ warn() {
 }
 
 usage() {
-    echo "usage: $NAME [--dry-run] on | off | run -- CMD..." >&2
+    echo "usage: $NAME [--dry-run] on | off | run [--path PATH] -- CMD..." >&2
     exit 2
 }
 
@@ -170,16 +180,6 @@ bench_cpus_into() {
     sort_cpus "$1"
 }
 
-# Stop unless this is root or a dry run. The message repeats the command line
-# with --dry-run added, quoted so that it can be pasted back into a shell.
-need_root() {
-    if ((!DRY_RUN)) && ((EUID != 0)); then
-        local again
-        printf -v again '%q ' "$0" --dry-run "${ARGS[@]}"
-        die "$1 needs root: run it with sudo, or see what it would do with: ${again% }"
-    fi
-}
-
 # Check the CPUs to set aside, and set BENCH and OTHERS to them and to the
 # rest of the online CPUs, as kernel CPU lists.
 choose_cpus() {
@@ -221,7 +221,6 @@ rcuo_threads() {
 }
 
 cmd_on() {
-    need_root on
     choose_cpus
     act "$PYTHON" -m pyperf system tune --affinity="$BENCH"
     if ! grep -qw cpuset "$CGROUP_ROOT/cgroup.subtree_control"; then
@@ -246,7 +245,6 @@ cmd_on() {
 }
 
 cmd_off() {
-    need_root off
     local online
     online=$(<"$SYS/devices/system/cpu/online")
     act "$PYTHON" -m pyperf system reset
@@ -268,11 +266,22 @@ cmd_off() {
     echo "$NAME: all CPUs run everything again"
 }
 
+# Run CMD as the user who ran sudo, with that user's HOME, USER and LOGNAME,
+# and with the PATH given by --path, if any.
 cmd_run() {
+    local path=
+    if [[ ${1:-} == --path ]]; then
+        (($# >= 2)) || usage
+        path=$2
+        shift 2
+    fi
+    [[ ${1:-} == -- ]] && shift
     (($# > 0)) || usage
-    need_root run
-    # CMD runs as the user who ran sudo. A dry run without sudo shows CMD
-    # running as the user who ran benchmode.
+    # A dry run without sudo shows CMD running as the user who ran benchmode,
+    # with the PATH a real run would pass along.
+    if ((EUID != 0)) && [[ -z $path ]]; then
+        path=$PATH
+    fi
     local uid gid
     if [[ -n ${SUDO_UID:-} && -n ${SUDO_GID:-} ]]; then
         uid=$SUDO_UID gid=$SUDO_GID
@@ -284,22 +293,35 @@ cmd_run() {
     if ((!DRY_RUN)); then
         [[ -d $CGROUP ]] || die "$CGROUP does not exist: run on first"
     fi
+    local name home entry
+    entry=$(getent passwd "$uid") || die "there is no user with ID $uid"
+    IFS=: read -r name _ _ _ _ home _ <<<"$entry"
+    local -a environment=(HOME="$home" USER="$name" LOGNAME="$name")
+    [[ -n $path ]] && environment+=(PATH="$path")
     put "$CGROUP/cgroup.procs" $$
-    act exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$@"
+    act exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- env "${environment[@]}" "$@"
 }
 
 if [[ ${1:-} == --dry-run ]]; then
     DRY_RUN=1
     shift
 fi
-ARGS=("$@")
 case ${1:-} in
+    on | off | run) ;;
+    *) usage ;;
+esac
+if ((!DRY_RUN && EUID != 0)); then
+    again=(sudo -- "$SELF" "$@")
+    if [[ $1 == run && ${2:-} != --path ]]; then
+        again=(sudo -- "$SELF" run --path "$PATH" "${@:2}")
+    fi
+    # The command is quoted so that it can be pasted back into a shell.
+    printf -v shown '%q ' "${again[@]}"
+    echo "$NAME: $1 needs root; running: ${shown% }" >&2
+    exec "${again[@]}"
+fi
+case $1 in
     on) cmd_on ;;
     off) cmd_off ;;
-    run)
-        shift
-        [[ ${1:-} == -- ]] && shift
-        cmd_run "$@"
-        ;;
-    *) usage ;;
+    run) cmd_run "${@:2}" ;;
 esac

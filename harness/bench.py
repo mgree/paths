@@ -8,9 +8,9 @@ process.
 Run it inside bench mode, so that it and every driver it starts are in the
 cgroup paths-bench:
 
-    sudo tools/benchmode on
-    sudo tools/benchmode run -- .venv/bin/python -m harness.bench
-    sudo tools/benchmode off
+    tools/benchmode on
+    tools/benchmode run -- .venv/bin/python -m harness.bench
+    tools/benchmode off
 
 Outside bench mode it refuses to run, unless it is given --unpinned, which
 marks the results as unpinned.

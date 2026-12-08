@@ -128,8 +128,8 @@ def require_bench_mode(unpinned: bool) -> dict:
     if not in_bench_cgroup():
         raise SystemExit(
             f"This process isn't in the cgroup {CGROUP_NAME}, so it isn't in bench mode. "
-            "Start bench mode with 'sudo tools/benchmode on' and run under "
-            "'sudo tools/benchmode run -- ...', or pass --unpinned to time anyway "
+            "Start bench mode with 'tools/benchmode on' and run under "
+            "'tools/benchmode run -- ...', or pass --unpinned to time anyway "
             "and mark the results as unpinned."
         )
     return describe(pinned=True)
