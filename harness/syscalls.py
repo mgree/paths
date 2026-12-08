@@ -222,16 +222,7 @@ def main(argv: list[str] | None = None) -> None:
                 "caches": caches,
                 "strace": strace_version,
                 "drivers": [
-                    {
-                        "name": d.name,
-                        **bench._driver_record(d),
-                        "strategies": [s.name for s in chosen[d.name]],
-                        "unavailable": {
-                            s.name: s.unavailable for s in offered[d.name] if s.unavailable
-                        },
-                        "how": {s.name: s.how for s in offered[d.name] if s.how},
-                    }
-                    for d in drivers
+                    bench.driver_entry(d, offered[d.name], chosen[d.name]) for d in drivers
                 ],
                 "options": {
                     "targets": targets,

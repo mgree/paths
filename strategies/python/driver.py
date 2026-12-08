@@ -292,7 +292,7 @@ def main() -> None:
     match args:
         case ["list"]:
             for name, s in STRATEGIES.items():
-                print(f"STRATEGY {name} {s.semantics}")
+                print(f"STRATEGY {name} {s.semantics} {s.mechanism}")
         case ["once", name, op, root, path]:
             with prepare(name, op, root, loop=False) as c:
                 once(c, path)

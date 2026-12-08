@@ -1,7 +1,8 @@
 """Tests of the system-call counts, using the real drivers on a small tree.
 They check that a count is of exactly the calls a strategy makes for its
-requests, and that it doesn't change from run to run, as the start and exit
-of a driver with a runtime do."""
+requests, that it doesn't change from run to run, as the start and exit of a
+driver with a runtime do, and that each strategy makes the calls its
+mechanism needs."""
 
 import shutil
 
@@ -73,3 +74,44 @@ def test_counts_are_the_same_from_run_to_run(built: bench.Built, name: str) -> N
     assert first, "the strategy made no system calls"
     for _ in range(4):
         assert strategy_calls() == first
+
+
+# System calls that look a path up, as opposed to working on a descriptor.
+LOOKUPS = {"openat", "openat2", "readlink", "readlinkat", "newfstatat", "statx", "lstat", "stat"}
+# Every request in FILES has this many components.
+COMPONENTS = 4
+
+
+def offered() -> list[tuple[str, client.StrategyInfo]]:
+    """Return every strategy each driver here offers and can run, with the
+    driver's name, building the drivers first."""
+    out = []
+    for name, driver in DRIVERS.items():
+        client.build(driver)
+        out += [(name, s) for s in client.list_strategies(driver.command) if not s.unavailable]
+    return out
+
+
+@pytest.mark.parametrize(
+    "name, strategy", offered(), ids=lambda x: x if isinstance(x, str) else x.name
+)
+def test_a_strategy_makes_the_calls_its_mechanism_needs(
+    built: bench.Built, name: str, strategy: client.StrategyInfo
+) -> None:
+    """A strategy's mechanism, as list gives it, matches the system calls it
+    makes: a strategy that says it concatenates looks up the file once, by
+    its whole path, and one that says it walks opens every component."""
+    counted = counts(DRIVERS[name], strategy.name, built)
+    calls = {call: n for call, (n, _) in counted.items()}
+    n = len(FILES)
+    per_component = COMPONENTS * n
+    match strategy.mechanism:
+        case "concat" | "logical":
+            assert sum(calls.get(c, 0) for c in LOOKUPS) == n, calls
+        case "resolve":
+            assert calls.get("openat") == n, calls
+            assert sum(calls.get(c, 0) for c in LOOKUPS - {"openat"}) >= per_component, calls
+        case "walk":
+            assert calls.get("openat", 0) >= per_component, calls
+        case "openat2" | "openat2-walk":
+            assert calls.get("openat2", 0) >= n, calls

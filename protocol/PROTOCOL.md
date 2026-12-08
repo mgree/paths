@@ -183,14 +183,35 @@ HIST <outcome> <lower> <count>
 `list` prints one line per strategy, in one of the following formats:
 
 ```
-STRATEGY <name> <semantics>
-STRATEGY <name> <semantics> <how>
-UNAVAILABLE <name> <semantics> <reason>
+STRATEGY <name> <semantics> <mechanism>
+STRATEGY <name> <semantics> <mechanism> <how>
+UNAVAILABLE <name> <semantics> <mechanism> <reason>
 ```
+
+The first strategy listed is the language's plain idiom, such as joining the
+root and the request with the standard library's join. The figures measure
+the language's other strategies against it.
 
 - `<name>` uses `a-z`, `0-9` and `-`, and is unique within the driver.
 - `<semantics>` picks the expectations that judge the strategy: `beneath`
   (a fixture's `[expect]`) or `in_root` (`[expect.in_root]`).
+- `<mechanism>` says how the strategy finds the file, so that strategies in
+  different languages can be compared. It is one of these:
+  + `concat`: join the root and the request as strings, and open the result.
+  + `logical`: the same, but first clean up or refuse `.` and `..` as text,
+    without looking at the filesystem.
+  + `resolve`: resolve symlinks in the process, asking the kernel about each
+    component in turn (with `readlink` or `lstat`), check the result, and
+    open it by its path.
+  + `walk`: open each component in turn with `openat`, relative to the
+    directory opened before, and follow symlinks in the process.
+  + `openat2`: make one `openat2` call, with `RESOLVE_BENEATH` or
+    `RESOLVE_IN_ROOT`, so the kernel resolves the whole request.
+  + `openat2-walk`: `openat2`, but `walk` for a request longer than
+    `PATH_MAX`.
+
+  A library that picks its way of working when it starts reports the one it
+  picked on this host.
 - `<how>` (optional) says how the strategy runs on this host, for a strategy
   that picks between ways of working when it starts (`openat2` with or without
   `OPENAT2_REGULAR`, say); it is the rest of the line. Results record it, so

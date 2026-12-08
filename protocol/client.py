@@ -18,7 +18,7 @@ from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
 from time import monotonic, sleep
-from typing import Callable, cast
+from typing import Callable, Literal, cast, get_args
 
 from treegen.spec import SEMANTICS, Op, Semantics
 
@@ -141,10 +141,16 @@ def absolute(command: tuple[str, ...]) -> list[str]:
 # --- what drivers print --------------------------------------------------------
 
 
+# How a strategy finds the file: see PROTOCOL.md.
+Mechanism = Literal["concat", "logical", "resolve", "walk", "openat2", "openat2-walk"]
+MECHANISMS: tuple[Mechanism, ...] = get_args(Mechanism)
+
+
 @dataclass(frozen=True)
 class StrategyInfo:
     name: str
     semantics: Semantics
+    mechanism: Mechanism
     unavailable: str | None = None  # why this host cannot run it
     how: str | None = None  # how it runs on this host, if that depends on the host
 
@@ -199,8 +205,9 @@ _TIME = re.compile(rf"TIME {_NUM}")
 _WARMUP = re.compile(rf"WARMUP {_NUM}")
 _HIST = re.compile(rf"HIST {_NUM} {_NUM} {_NUM}")
 _SEMANTICS = "|".join(SEMANTICS)
-_STRATEGY = re.compile(rf"STRATEGY ([a-z0-9-]+) ({_SEMANTICS})(?: (.+))?")
-_UNAVAILABLE = re.compile(rf"UNAVAILABLE ([a-z0-9-]+) ({_SEMANTICS}) (.+)")
+_MECHANISM = "|".join(MECHANISMS)
+_STRATEGY = re.compile(rf"STRATEGY ([a-z0-9-]+) ({_SEMANTICS}) ({_MECHANISM})(?: (.+))?")
+_UNAVAILABLE = re.compile(rf"UNAVAILABLE ([a-z0-9-]+) ({_SEMANTICS}) ({_MECHANISM}) (.+)")
 
 
 def parse_run(stdout: str, mode: str) -> Run:
@@ -260,9 +267,11 @@ def parse_list(stdout: str) -> list[StrategyInfo]:
     out = []
     for line in stdout.splitlines():
         if m := _STRATEGY.fullmatch(line):
-            out.append(StrategyInfo(m[1], cast(Semantics, m[2]), how=m[3]))
+            out.append(StrategyInfo(m[1], cast(Semantics, m[2]), cast(Mechanism, m[3]), how=m[4]))
         elif m := _UNAVAILABLE.fullmatch(line):
-            out.append(StrategyInfo(m[1], cast(Semantics, m[2]), m[3]))
+            out.append(
+                StrategyInfo(m[1], cast(Semantics, m[2]), cast(Mechanism, m[3]), unavailable=m[4])
+            )
         else:
             raise ProtocolError(f"unexpected line {line!r}")
     names = [s.name for s in out]

@@ -32,6 +32,8 @@ use rustix::process::umask;
 use args::Command;
 use strategies::STRATEGIES;
 
+use crate::strategies::StrategyEntry;
+
 /// The name the driver was run as, for messages.
 static NAME: OnceLock<String> = OnceLock::new();
 
@@ -66,8 +68,14 @@ fn main() {
     }
     match Command::parse(&args).unwrap_or_else(|why| usage(why)) {
         Command::List => {
-            for s in STRATEGIES {
-                println!("STRATEGY {} {}", s.name, s.semantics);
+            for StrategyEntry {
+                name,
+                semantics,
+                mechanism,
+                ..
+            } in STRATEGIES
+            {
+                println!("STRATEGY {name} {semantics} {mechanism}");
             }
         }
         Command::Run(cmd) => {

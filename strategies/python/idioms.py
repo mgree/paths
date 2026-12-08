@@ -15,7 +15,7 @@ class Join(Strategy):
     """join: open(os.path.join(root, path)). os.path.join discards the root
     when the request is absolute."""
 
-    name, semantics = "join", "beneath"
+    name, semantics, mechanism = "join", "beneath", "concat"
 
     def __init__(self, root: str):
         self.root = root
@@ -30,7 +30,7 @@ class Pathlib(Strategy):
     components, repeated slashes and a trailing slash, but keeps "..", which
     can't be removed without looking at the tree."""
 
-    name, semantics = "pathlib", "beneath"
+    name, semantics, mechanism = "pathlib", "beneath", "concat"
 
     def __init__(self, root: str):
         self.root = Path(root)
@@ -51,7 +51,7 @@ class Realpath(Strategy):
     The root is resolved once, so that it can be compared directly with what
     realpath returns for each request."""
 
-    name, semantics = "realpath", "beneath"
+    name, semantics, mechanism = "realpath", "beneath", "resolve"
 
     def __init__(self, root: str):
         self.root = os.path.realpath(root)
@@ -71,7 +71,7 @@ class Resolve(Strategy):
     RuntimeError raised from the OSError, so the strategy raises that OSError
     again, as later versions do."""
 
-    name, semantics = "resolve", "beneath"
+    name, semantics, mechanism = "resolve", "beneath", "resolve"
 
     def __init__(self, root: str):
         self.root = Path(root).resolve()
@@ -100,7 +100,7 @@ class HttpServer(Strategy):
     translate_path needs only the handler's directory, so the strategy makes a
     handler without a request: __init__ would start serving one."""
 
-    name, semantics = "http-server", "in_root"
+    name, semantics, mechanism = "http-server", "in_root", "logical"
 
     def __init__(self, root: str):
         self.handler = SimpleHTTPRequestHandler.__new__(SimpleHTTPRequestHandler)

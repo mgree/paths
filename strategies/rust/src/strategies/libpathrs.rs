@@ -28,7 +28,7 @@ use pathrs::Root;
 use pathrs::error::{Error, ErrorKind};
 use pathrs::flags::OpenFlags;
 
-use super::{Failure, Op, Refusal, Semantics, Strategy};
+use super::{Failure, Mechanism, Op, Refusal, Semantics, Strategy};
 
 pub struct Libpathrs {
     root: Root,
@@ -56,6 +56,7 @@ impl From<Error> for Failure {
 impl Strategy for Libpathrs {
     const NAME: &'static str = "libpathrs";
     const SEMANTICS: Semantics = Semantics::InRoot;
+    const MECHANISM: Mechanism = Mechanism::Openat2;
 
     fn prepare(root: &Path) -> io::Result<Self> {
         Ok(Libpathrs {

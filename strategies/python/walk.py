@@ -187,7 +187,7 @@ class Walk(Strategy):
 
 
 class WalkBeneath(Walk):
-    name, semantics = "walk-beneath", "beneath"
+    name, semantics, mechanism = "walk-beneath", "beneath", "walk"
 
     def leave_root(self) -> None:
         """Refuse the request, as RESOLVE_BENEATH does."""
@@ -195,7 +195,7 @@ class WalkBeneath(Walk):
 
 
 class WalkInRoot(Walk):
-    name, semantics = "walk-in-root", "in_root"
+    name, semantics, mechanism = "walk-in-root", "in_root", "walk"
 
     def leave_root(self) -> None:
         """Stay at the root, as RESOLVE_IN_ROOT does."""

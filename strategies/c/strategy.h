@@ -36,10 +36,24 @@ enum semantics
     IN_ROOT
 };
 
+// How a strategy finds the file, so that strategies in different languages
+// can be compared. `list` prints these as the protocol's `concat`, `logical`,
+// `resolve`, `walk`, `openat2` and `openat2-walk`.
+enum mechanism
+{
+    CONCAT,
+    LOGICAL,
+    RESOLVE,
+    WALK,
+    OPENAT2,
+    OPENAT2_WALK
+};
+
 struct strategy
 {
     const char *name;
     enum semantics semantics;
+    enum mechanism mechanism;
 
     // Returns why this host can't run the strategy, or NULL if it can. The
     // pointer itself is NULL for a strategy that every host can run.

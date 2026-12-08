@@ -33,7 +33,7 @@ class Libpathrs(Strategy):
     last component is a symlink. The strategy resolves the root first, as the
     Rust driver's libpathrs strategy does."""
 
-    name, semantics = "libpathrs", "in_root"
+    name, semantics, mechanism = "libpathrs", "in_root", "openat2"
 
     def __init__(self, root: str):
         self.root = pathrs.Root(os.path.realpath(root))

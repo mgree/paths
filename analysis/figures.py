@@ -15,11 +15,13 @@ The main figures show one strategy of each family: the -beneath strategy of
 each pair that differs only in semantics. The supplementary figure in-root
 shows that each -in-root strategy costs what its -beneath twin does.
 
-The figure syscalls plots each strategy's median time per call against the
-system calls it makes per call, counted by harness.syscalls. It needs counts
-from the same driver binary as the benchmark session: the newest such file in
-results/raw or results/sessions, or one named with --syscalls. Without one,
-the module leaves the figure out and says so.
+The figure syscalls plots every driver's strategies' median time per call
+against the system calls they make per call, counted by harness.syscalls,
+with color for each strategy's mechanism, as its driver's list gives it, and
+shape for its language. It needs counts from the same driver binaries as the
+benchmark session: the newest such file in results/raw or results/sessions,
+or one named with --syscalls. Without one, the module leaves the figure out
+and says so. The other figures draw one driver, named with --driver.
 
 With no session named, the module draws the newest one in results/sessions.
 
@@ -40,7 +42,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import altair as alt
 import vl_convert as vlc
@@ -65,6 +67,16 @@ FAMILIES = {
     "walk": "#f2a600",
     "openat2": "#ee7fac",
     "openat2-walk": "#008a17",
+}
+# Each mechanism's color: the color of the C family that uses it, so the
+# figure that compares languages colors C's strategies as C's own figures do.
+MECHANISMS = {
+    "concat": FAMILIES["string-concat"],
+    "logical": FAMILIES["logical"],
+    "resolve": FAMILIES["realpath"],
+    "walk": FAMILIES["walk"],
+    "openat2": FAMILIES["openat2"],
+    "openat2-walk": FAMILIES["openat2-walk"],
 }
 # The order targets appear in: tmpfs first, as the one with no storage under it.
 TARGETS = ["tmpfs", "ext4"]
@@ -1077,11 +1089,18 @@ CALLS_HEIGHT = 360
 # The one target the figure shows: on ext4 the times have the same shape, and
 # only realpath's counts differ, by the depth of the root's own path.
 CALLS_TARGET = "tmpfs"
-# How far apart, in pixels, the families that make the same calls at every
+# How far apart, in pixels, the strategies that make the same calls at every
 # depth are drawn, so their points don't hide one another.
-CALLS_NUDGE = 7
-# How far right of the plot the families' key sits, in pixels.
+CALLS_NUDGE = 5
+# How far right of the plot the mechanisms' key sits, in pixels.
 CALLS_KEY_OFFSET = 16
+# Each driver's shape, in the order the session lists the drivers.
+DRIVER_SHAPES = ["circle", "square", "triangle-up", "diamond", "cross", "triangle-down"]
+# The area of the points for each depth. The smallest is large enough for its
+# shape to be seen.
+CALLS_DEPTH_SIZES = (30, 60, 120, 220)
+# Points closer than this, in pixels, share one label.
+CALLS_LABEL_GAP = 14
 
 
 def count_rows(records: list[dict], driver: str) -> dict[tuple[str, int, str], dict]:
@@ -1132,66 +1151,144 @@ def realpath_fit(rows: list[dict]) -> tuple[float, float, float] | None:
     return (su * vv - sv * uv) / det, (sv * uu - su * uv) / det, others.pop()
 
 
-def _listed(names: list[str]) -> str:
-    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+def _calls_labels(picked: list[dict], x_domain: list[float], y_domain: list[float]) -> list[dict]:
+    """Return the labels for time_against_calls: where a language has more
+    than one strategy of a mechanism, each is named at its deepest point.
+    Points closer than CALLS_LABEL_GAP pixels share one label, since one hides
+    the other. A label near the right edge sits to its point's left, and
+    labels that would overlap are moved apart."""
 
+    def pixels(r: dict) -> tuple[float, float]:
+        def at(v: float, domain: list[float], size: float) -> float:
+            return math.log10(v / domain[0]) / math.log10(domain[1] / domain[0]) * size
 
-def time_against_calls(
-    data: list[dict], counts: dict[tuple[str, int, str], dict]
-) -> alt.LayerChart | alt.FacetChart:
-    """Return each family's median time per call against the system calls it
-    makes per call, at each depth of the depth sweep, joined from shallowest
-    to deepest. A dashed line marks a fixed cost per system call, fitted to
-    the walk, so a family whose time grows only with its calls runs along it.
-    A dashed curve marks realpath_fit's fit to realpath. Families that make the same calls at every depth are drawn a few pixels
-    apart. openat2-walk is left out, since below PATH_MAX it runs the same
-    code as openat2."""
-    picked = []
-    for r in depth_sweep(data).rows:
-        key = (r["target"], r["depth"], r["strategy"])
-        if r["target"] != CALLS_TARGET or r["family"] == "openat2-walk" or key not in counts:
+        return at(r["x"], x_domain, CALLS_WIDTH), CALLS_HEIGHT - at(r["ns"], y_domain, CALLS_HEIGHT)
+
+    deepest: dict[str, dict] = {}
+    for r in picked:
+        if r["line"] not in deepest or r["depth"] > deepest[r["line"]]["depth"]:
+            deepest[r["line"]] = r
+    groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for r in deepest.values():
+        groups[r["driver"], r["mechanism"]].append(r)
+    labels = []
+    for group in groups.values():
+        if len(group) < 2:
             continue
-        picked.append(
-            {
-                "family": r["family"],
-                "strategy": r["strategy"],
-                "depth": r["depth"],
-                "ns": r["p50"],
-                **counts[key],
-            }
-        )
-    families = _shown(sorted(picked, key=lambda r: list(FAMILIES).index(r["family"])))
+        clusters: list[list[dict]] = []
+        for r in group:
+            near = next(
+                (c for c in clusters if math.dist(pixels(c[0]), pixels(r)) < CALLS_LABEL_GAP), None
+            )
+            if near is None:
+                clusters.append([r])
+            else:
+                near.append(r)
+        for c in clusters:
+            px, py = pixels(max(c, key=lambda r: r["x"]))
+            text = ", ".join(r["strategy"] for r in c)
+            width = KEY_SMALL_CHAR_WIDTH * len(text)
+            right = px > CALLS_WIDTH * 0.8
+            left_edge = px - 10 - width if right else px + 10
+            labels.append(
+                {
+                    "x": max(r["x"] for r in c),
+                    "py": py,
+                    "span": (left_edge, left_edge + width),
+                    "text": text,
+                    "align": "right" if right else "left",
+                }
+            )
+    # Labels whose text would overlap are moved apart, the lower one down.
+    labels.sort(key=lambda t: t["py"])
+    for i, t in enumerate(labels):
+        for above in labels[:i]:
+            overlaps = t["span"][0] < above["span"][1] and above["span"][0] < t["span"][1]
+            if overlaps and t["py"] - above["py"] < CALLS_LABEL_GAP:
+                t["py"] = above["py"] + CALLS_LABEL_GAP
+    decades = math.log10(y_domain[1] / y_domain[0])
+    return [
+        {
+            "x": t["x"],
+            "ns": y_domain[0] * 10 ** ((CALLS_HEIGHT - t["py"]) / CALLS_HEIGHT * decades),
+            "text": t["text"],
+            "align": t["align"],
+        }
+        for t in labels
+    ]
+
+
+def time_against_calls(records: list[dict], counts: list[dict]) -> alt.LayerChart | alt.FacetChart:
+    """Return every driver's strategies' median time per call against the
+    system calls they make per call, at each depth of the depth sweep, joined
+    from shallowest to deepest. Color gives the mechanism and shape the
+    language. Strategies that make the same calls at every depth are drawn a
+    few pixels apart. Where a language has more than one strategy of a
+    mechanism, each is labeled at its deepest point.
+
+    A dashed line marks a fixed cost per system call, fitted to C's walk, so a
+    strategy whose time grows only with its calls runs along it. A dashed
+    curve marks realpath_fit's fit to C's realpath. A -in-root strategy is
+    left out where the driver has its -beneath twin, which costs the same, and
+    openat2-walk is left out, since below PATH_MAX it runs the same code as
+    openat2."""
+    header = records[0]
+    drivers = [d["name"] for d in header["drivers"]]
+    picked = []
+    for d in header["drivers"]:
+        counted = count_rows(counts, d["name"])
+        for r in depth_sweep(rows(records, d["name"])).rows:
+            key = (r["target"], r["depth"], r["strategy"])
+            mechanism = d["mechanisms"][r["strategy"]]
+            if r["target"] != CALLS_TARGET or mechanism == "openat2-walk" or key not in counted:
+                continue
+            picked.append(
+                {
+                    "driver": d["name"],
+                    "strategy": r["strategy"],
+                    "line": f"{d['name']}/{r['strategy']}",
+                    "mechanism": mechanism,
+                    "depth": r["depth"],
+                    "ns": r["p50"],
+                    **counted[key],
+                }
+            )
+    lines_shown = list(dict.fromkeys(r["line"] for r in picked))
+    mechanisms = [m for m in MECHANISMS if any(r["mechanism"] == m for r in picked)]
     depths = sorted({r["depth"] for r in picked})
 
-    # Families whose counts match at every depth share an x position, so
+    def series(line: str) -> tuple:
+        return tuple(sorted((r["depth"], r["per_call"]) for r in picked if r["line"] == line))
+
+    # Strategies whose counts match at every depth share an x position, so
     # they are spread around it.
     alike: dict[tuple, list[str]] = defaultdict(list)
-    for f in families:
-        series = tuple(sorted((r["depth"], r["per_call"]) for r in picked if r["family"] == f))
-        alike[series].append(f)
+    for line in lines_shown:
+        alike[series(line)].append(line)
     nudge = {}
     for group in alike.values():
-        for i, f in enumerate(group):
-            nudge[f] = (i - (len(group) - 1) / 2) * CALLS_NUDGE
+        for i, line in enumerate(group):
+            nudge[line] = (i - (len(group) - 1) / 2) * CALLS_NUDGE
     x_domain = _log_domain([r["per_call"] for r in picked])
     # On a log axis, moving a point a fixed number of pixels multiplies its
     # value by a fixed factor. Each point is drawn at x, its count times its
-    # family's factor; the tooltip gives the count itself.
+    # strategy's factor; the tooltip gives the count itself.
     decades_per_pixel = math.log10(x_domain[1] / x_domain[0]) / CALLS_WIDTH
-    area = dict(zip(depths, DEPTH_SIZES, strict=True))
+    area = dict(zip(depths, CALLS_DEPTH_SIZES, strict=True))
     for r in picked:
-        r["x"] = r["per_call"] * 10 ** (nudge[r["family"]] * decades_per_pixel)
+        r["x"] = r["per_call"] * 10 ** (nudge[r["line"]] * decades_per_pixel)
         r["dot_size"] = area[r["depth"]]
 
-    # The walk's cost per system call: the geometric mean over depths of its
+    # C's walk's cost per system call: the geometric mean over depths of its
     # time over its calls, which is the least-squares fit of time = c calls on
     # log axes.
-    walk = [r for r in picked if r["family"] == "walk"]
+    walk = [r for r in picked if r["driver"] == "c" and r["mechanism"] == "walk"]
     per_syscall = _geometric_mean([r["ns"] / r["per_call"] for r in walk]) if walk else None
-    realpath = [r for r in picked if r["family"] == "realpath"]
+    realpath = [r for r in picked if r["driver"] == "c" and r["mechanism"] == "resolve"]
     fit = realpath_fit(realpath)
 
     y_scale, y_axis = _log_scale([r["ns"] for r in picked])
+    labels = _calls_labels(picked, x_domain, y_scale.domain)
     x = alt.X(
         "x:Q",
         scale=alt.Scale(type="log", domain=x_domain, nice=False),
@@ -1199,16 +1296,25 @@ def time_against_calls(
         title="system calls per call (counted with strace)",
     )
     y = alt.Y("ns:Q", scale=y_scale, axis=y_axis, title="median time per call (ns)")
-    base = alt.Chart(alt.Data(values=picked)).encode(
-        x=x,
-        y=y,
-        color=_family_color(alt.Legend(title=None, values=families, offset=CALLS_KEY_OFFSET)),
+    color = alt.Color(
+        "mechanism:N",
+        scale=alt.Scale(domain=list(MECHANISMS), range=list(MECHANISMS.values())),
+        legend=alt.Legend(title="mechanism", values=mechanisms, offset=CALLS_KEY_OFFSET),
     )
-    lines = base.mark_line(strokeWidth=1.5).encode(order="depth:Q")
+    shape = alt.Shape(
+        "driver:N",
+        scale=alt.Scale(domain=drivers, range=DRIVER_SHAPES[: len(drivers)]),
+        legend=alt.Legend(title="language", offset=CALLS_KEY_OFFSET),
+    )
+    base = alt.Chart(alt.Data(values=picked)).encode(x=x, y=y, color=color)
+    lines = base.mark_line(strokeWidth=1.5).encode(detail="line:N", order="depth:Q")
     points = base.mark_point(filled=True, opacity=1).encode(
+        shape=shape,
         size=alt.Size("dot_size:Q", scale=None, legend=None),
         tooltip=[
+            "driver:N",
             "strategy:N",
+            "mechanism:N",
             "depth:Q",
             alt.Tooltip("per_call:Q", format="g", title="system calls per call"),
             "calls:N",
@@ -1230,12 +1336,11 @@ def time_against_calls(
         layers.append(
             alt.Chart(alt.Data(values=[{"x": at, "ns": at * per_syscall}]))
             .mark_text(align="left", baseline="top", dx=8, fontSize=10,
-                       color=SECONDARY_INK, text=f"{per_syscall:.0f} ns per system call")
+                       color=SECONDARY_INK, text=f"C's walk: {per_syscall:.0f} ns per system call")
             .encode(x=x, y=y)
         )  # fmt: skip
     if fit is not None:
-        # The curve runs across realpath's counts. Its label sits to the left
-        # of its upper end, above the strategies that make two calls.
+        # The curve runs across realpath's counts.
         per_call, per_component, others = fit
         lo, hi = min(r["per_call"] for r in realpath), max(r["per_call"] for r in realpath)
         steps = 40
@@ -1249,14 +1354,13 @@ def time_against_calls(
             .mark_line(color=RULE_INK, strokeWidth=1, strokeDash=[4, 3])
             .encode(x=x, y=y)
         )
-        layers.append(
-            alt.Chart(alt.Data(values=[curve[-1]]))
-            .mark_text(align="right", baseline="middle", dx=-24, fontSize=10, lineHeight=12,
-                       color=SECONDARY_INK,
-                       text=[f"{per_call:.0f} ns per system call",
-                             f"+ {per_component:.0f} ns per component its readlinks resolve"])
-            .encode(x=x, y=y)
-        )  # fmt: skip
+    sides: list[tuple[Literal["left", "right"], int]] = [("left", 10), ("right", -10)]
+    texts = [
+        alt.Chart(alt.Data(values=[t for t in labels if t["align"] == align]))
+        .mark_text(align=align, baseline="middle", dx=dx, fontSize=10, color=SECONDARY_INK)
+        .encode(x=x, y=y, text="text:N")
+        for align, dx in sides
+    ]
     inset = inset_key(
         [
             ("depth", [(("point", {"filled": True, "size": a, "color": SECONDARY_INK}), str(d))
@@ -1265,13 +1369,19 @@ def time_against_calls(
         right=CALLS_WIDTH - 6,
         bottom=CALLS_HEIGHT - 6,
     )  # fmt: skip
-    same = [g for g in alike.values() if len(g) > 1]
     subtitle = [
-        f"one point per depth, {CALLS_TARGET}, working set half the L3"
-        + "".join(f"; {_listed(g)} make the same calls" for g in same),
-        "openat2-walk is left out: below PATH_MAX it runs openat2",
+        f"one point per depth, {CALLS_TARGET}, working set half the L3;"
+        " strategies that make the same calls are drawn a few pixels apart",
+        "-in-root twins and openat2-walk are left out: below PATH_MAX they cost what"
+        " their -beneath twins and openat2 do",
     ]
-    return alt.layer(*layers, lines, points, *inset).properties(
+    if fit is not None:
+        per_call, per_component, _ = fit
+        subtitle.append(
+            f"curve: C's realpath, {per_call:.0f} ns per system call"
+            f" + {per_component:.0f} ns per component its readlinks resolve"
+        )
+    return alt.layer(*layers, lines, points, *texts, *inset).properties(
         width=CALLS_WIDTH,
         height=CALLS_HEIGHT,
         title=alt.Title(
@@ -1286,9 +1396,9 @@ def entry(header: dict, driver: str) -> dict | None:
     return next((d for d in header["drivers"] if d["name"] == driver), None)
 
 
-def find_counts(driver: dict) -> Path | None:
-    """Return the newest finished file of counts made with the same binary as
-    driver, an entry in a bench session's header, or None."""
+def find_counts(drivers: list[dict]) -> Path | None:
+    """Return the newest finished file of counts made with the same binaries
+    as drivers, the entries in a bench session's header, or None."""
     files = sorted(
         (f for d in COUNTS_DIRS for f in d.glob("syscalls-*.jsonl")),
         key=lambda f: f.name,
@@ -1298,10 +1408,17 @@ def find_counts(driver: dict) -> Path | None:
         lines = f.read_text().splitlines()
         if not lines or json.loads(lines[-1])["kind"] != "end":
             continue
-        counted = entry(json.loads(lines[0]), driver["name"])
-        if counted is not None and counted["sha256"] == driver["sha256"]:
+        header = json.loads(lines[0])
+        if all(same_binary(header, d) for d in drivers):
             return f
     return None
+
+
+def same_binary(header: dict, driver: dict) -> bool:
+    """Return whether the session with header ran the same binary as driver,
+    an entry in another session's header."""
+    counted = entry(header, driver["name"])
+    return counted is not None and counted["sha256"] == driver["sha256"]
 
 
 def find_correctness(header: dict) -> str:
@@ -1393,7 +1510,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument(
         "--syscalls",
         type=Path,
-        help="counts from harness.syscalls (default: the newest from the same driver binary)",
+        help="counts from harness.syscalls (default: the newest from the same driver binaries)",
     )
     p.add_argument(
         "--driver",
@@ -1430,22 +1547,19 @@ def main(argv: list[str] | None = None) -> None:
     for name, draw in FIGURES.items():
         charts[name] = partial(draw, data)
         if name == "depth-scaling":
-            counts_file = args.syscalls or find_counts(timed)
+            counts_file = args.syscalls or find_counts(records[0]["drivers"])
             if counts_file is None:
-                sources["system-call counts"] = "none from this session's driver binary"
+                sources["system-call counts"] = "none from this session's driver binaries"
                 continue
             sources["system-call counts"] = str(counts_file)
             counts = [json.loads(line) for line in counts_file.read_text().splitlines()]
-            counted = entry(counts[0], args.driver)
-            if counted is None:
-                print(f"{counts_file} has no counts for the {args.driver} driver.", file=sys.stderr)
-                continue
-            if counted["sha256"] != timed["sha256"]:
-                print(
-                    f"{counts_file} comes from a different driver binary than the session.",
-                    file=sys.stderr,
-                )
-            charts["syscalls"] = partial(time_against_calls, data, count_rows(counts, args.driver))
+            for d in records[0]["drivers"]:
+                if not same_binary(counts[0], d):
+                    print(
+                        f"{counts_file} has no counts from the session's {d['name']} driver binary.",
+                        file=sys.stderr,
+                    )
+            charts["syscalls"] = partial(time_against_calls, records, counts)
     # The names are right-aligned, so the paths after them line up.
     width = max(len(what) for what in sources) + 1
     for what, where in sources.items():

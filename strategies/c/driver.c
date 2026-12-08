@@ -454,17 +454,38 @@ static const char *semantics_name(enum semantics semantics) {
     abort(); // not a value of the enum
 }
 
+// The mechanism's name, as `list` gives it. The switch has no default, so a
+// new mechanism without a case here fails the build.
+static const char *mechanism_name(enum mechanism mechanism) {
+    switch (mechanism) {
+    case CONCAT:
+        return "concat";
+    case LOGICAL:
+        return "logical";
+    case RESOLVE:
+        return "resolve";
+    case WALK:
+        return "walk";
+    case OPENAT2:
+        return "openat2";
+    case OPENAT2_WALK:
+        return "openat2-walk";
+    }
+    abort(); // not a value of the enum
+}
+
 static void list_strategies(void) {
     for (const struct strategy *const *s = strategies; *s != NULL; s++) {
         const char *why = (*s)->unavailable ? (*s)->unavailable() : NULL;
         const char *how = (*s)->how ? (*s)->how() : NULL;
-        if (why == NULL && how == NULL) {
-            printf("STRATEGY %s %s\n", (*s)->name, semantics_name((*s)->semantics));
-        } else if (why == NULL) {
-            printf("STRATEGY %s %s %s\n", (*s)->name, semantics_name((*s)->semantics), how);
-        } else {
-            printf("UNAVAILABLE %s %s %s\n", (*s)->name, semantics_name((*s)->semantics), why);
+        printf("%s %s %s %s", why ? "UNAVAILABLE" : "STRATEGY", (*s)->name,
+               semantics_name((*s)->semantics), mechanism_name((*s)->mechanism));
+        if (why != NULL) {
+            printf(" %s", why);
+        } else if (how != NULL) {
+            printf(" %s", how);
         }
+        putchar('\n');
     }
 }
 

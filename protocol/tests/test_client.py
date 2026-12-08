@@ -65,26 +65,28 @@ def test_rejects_anything_else(stdout, mode, msg):
         client.parse_run(stdout, mode)
 
 
-def test_list_parses_every_kind_of_line():
+def test_list_parses_uncommon_lines():
     out = client.parse_list(
-        "STRATEGY walk-beneath beneath\n"
-        "STRATEGY openat2-beneath beneath openat2 with OPENAT2_REGULAR\n"
-        "UNAVAILABLE openat2-in-root in_root no openat2 here\n"
+        "STRATEGY openat2-beneath beneath openat2 openat2 with OPENAT2_REGULAR\n"
+        "UNAVAILABLE openat2-in-root in_root openat2 no openat2 here\n"
     )
     assert out == [
-        client.StrategyInfo("walk-beneath", "beneath"),
-        client.StrategyInfo("openat2-beneath", "beneath", how="openat2 with OPENAT2_REGULAR"),
-        client.StrategyInfo("openat2-in-root", "in_root", "no openat2 here"),
+        client.StrategyInfo(
+            "openat2-beneath", "beneath", "openat2", how="openat2 with OPENAT2_REGULAR"
+        ),
+        client.StrategyInfo("openat2-in-root", "in_root", "openat2", unavailable="no openat2 here"),
     ]
 
 
 @pytest.mark.parametrize(
     "stdout, msg",
     [
-        ("STRATEGY a beneath\nSTRATEGY a in_root\n", "listed twice"),
-        ("STRATEGY a sideways\n", "unexpected line"),
-        ("STRATEGY Walk_Beneath beneath\n", "unexpected line"),
-        ("UNAVAILABLE a beneath\n", "unexpected line"),  # no reason
+        ("STRATEGY a beneath walk\nSTRATEGY a in_root walk\n", "listed twice"),
+        ("STRATEGY a sideways walk\n", "unexpected line"),
+        ("STRATEGY a beneath\n", "unexpected line"),  # no mechanism
+        ("STRATEGY a beneath teleport\n", "unexpected line"),
+        ("STRATEGY Walk_Beneath beneath walk\n", "unexpected line"),
+        ("UNAVAILABLE a beneath walk\n", "unexpected line"),  # no reason
     ],
 )
 def test_list_rejects_anything_else(stdout, msg):

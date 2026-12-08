@@ -68,6 +68,7 @@ out:
 const struct strategy logical = {
     .name = "logical",
     .semantics = BENEATH,
+    .mechanism = LOGICAL,
     .unavailable = NULL,
     .how = NULL,
     .prepare = prepare,

@@ -17,7 +17,7 @@ use std::path::Path;
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt};
 
-use super::{Failure, Op, Semantics, Strategy};
+use super::{Failure, Mechanism, Op, Semantics, Strategy};
 
 pub struct CapStd {
     root: Dir,
@@ -39,6 +39,7 @@ fn options(op: Op) -> OpenOptions {
 impl Strategy for CapStd {
     const NAME: &'static str = "cap-std";
     const SEMANTICS: Semantics = Semantics::Beneath;
+    const MECHANISM: Mechanism = Mechanism::Openat2;
 
     fn prepare(root: &Path) -> io::Result<Self> {
         Ok(CapStd {

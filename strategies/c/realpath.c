@@ -76,6 +76,7 @@ static int open_realpath(void *state, const char *path, int flags, const char **
 const struct strategy realpath_check = {
     .name = "realpath",
     .semantics = BENEATH,
+    .mechanism = RESOLVE,
     .unavailable = NULL,
     .how = NULL,
     .prepare = prepare,

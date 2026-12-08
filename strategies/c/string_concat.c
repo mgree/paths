@@ -32,6 +32,7 @@ static int open_concat(void *state, const char *path, int flags, const char **la
 const struct strategy string_concat = {
     .name = "string-concat",
     .semantics = BENEATH,
+    .mechanism = CONCAT,
     .unavailable = NULL,
     .how = NULL,
     .prepare = prepare,

@@ -285,17 +285,28 @@ def _git(*args: str) -> str:
     return r.stdout.strip()
 
 
-def _driver_record(driver: client.Driver) -> dict:
-    """Return the driver's command, with a hash of each file in it, so a result
-    can be traced to the exact binary that produced it."""
+def driver_entry(
+    driver: client.Driver,
+    offered: list[client.StrategyInfo],
+    chosen: list[client.StrategyInfo],
+) -> dict:
+    """Return driver's entry in a session's header: its command, with a hash of
+    each file in it, so a result can be traced to the exact binary that
+    produced it; the strategies chosen; and what the driver says about every
+    strategy it offers."""
     command = client.absolute(driver.command)
     return {
+        "name": driver.name,
         "command": command,
         "sha256": {
             a: hashlib.sha256(Path(a).read_bytes()).hexdigest()
             for a in command
             if os.path.isfile(a)
         },
+        "strategies": [s.name for s in chosen],
+        "mechanisms": {s.name: s.mechanism for s in offered},
+        "unavailable": {s.name: s.unavailable for s in offered if s.unavailable},
+        "how": {s.name: s.how for s in offered if s.how},
     }
 
 
@@ -628,18 +639,7 @@ def main(argv: list[str] | None = None) -> None:
                 "dirty": bool(_git("status", "--porcelain")),
                 "machine": machine,
                 "pinned_to": pinned_to,
-                "drivers": [
-                    {
-                        "name": d.name,
-                        **_driver_record(d),
-                        "strategies": [s.name for s in strategies[d.name]],
-                        "unavailable": {
-                            s.name: s.unavailable for s in offered[d.name] if s.unavailable
-                        },
-                        "how": {s.name: s.how for s in offered[d.name] if s.how},
-                    }
-                    for d in drivers
-                ],
+                "drivers": [driver_entry(d, offered[d.name], strategies[d.name]) for d in drivers],
                 "options": {
                     "runs": args.runs,
                     "calls": args.calls,

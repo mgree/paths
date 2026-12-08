@@ -9,6 +9,8 @@ import os
 from typing import IO, ClassVar, Literal
 
 Semantics = Literal["beneath", "in_root"]
+# How a strategy finds the file: see the protocol's list.
+Mechanism = Literal["concat", "logical", "resolve", "walk", "openat2"]
 
 
 class Op(enum.Enum):
@@ -54,6 +56,7 @@ class Strategy(abc.ABC):
 
     name: ClassVar[str]
     semantics: ClassVar[Semantics]
+    mechanism: ClassVar[Mechanism]
 
     @abc.abstractmethod
     def __init__(self, root: str) -> None:

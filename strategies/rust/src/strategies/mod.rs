@@ -141,6 +141,7 @@ impl From<io::Error> for Failure {
 pub trait Strategy: Sized {
     const NAME: &'static str;
     const SEMANTICS: Semantics;
+    const MECHANISM: Mechanism;
 
     /// Prepare whatever the strategy keeps for `root`, before the first call.
     fn prepare(root: &Path) -> io::Result<Self>;
@@ -168,13 +169,35 @@ impl fmt::Display for Semantics {
     }
 }
 
-/// A strategy the driver offers: its name and semantics, for `list` and for
+/// How a strategy finds the file, so that strategies in different languages
+/// can be compared: see the protocol's `list`. Only the mechanisms this
+/// driver's strategies use are here.
+#[derive(Clone, Copy)]
+pub enum Mechanism {
+    Concat,
+    Resolve,
+    Openat2,
+}
+
+impl fmt::Display for Mechanism {
+    /// Write the mechanism's name, as `list` gives it.
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Mechanism::Concat => "concat",
+            Mechanism::Resolve => "resolve",
+            Mechanism::Openat2 => "openat2",
+        })
+    }
+}
+
+/// A strategy the driver offers: its name, semantics and mechanism, for `list` and for
 /// finding it by name, and the function that runs a command with it. That
 /// function is `modes::run` compiled for the strategy's type, so the timed
 /// calls aren't dispatched through a vtable.
 pub struct StrategyEntry {
     pub name: &'static str,
     pub semantics: Semantics,
+    pub mechanism: Mechanism,
     pub run: fn(&Run),
 }
 
@@ -183,6 +206,7 @@ impl StrategyEntry {
         StrategyEntry {
             name: S::NAME,
             semantics: S::SEMANTICS,
+            mechanism: S::MECHANISM,
             run: modes::run::<S>,
         }
     }

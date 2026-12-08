@@ -82,7 +82,7 @@ func main() {
 			usage("list takes no arguments")
 		}
 		for _, s := range strategies {
-			fmt.Fprintf(out, "STRATEGY %s %s\n", s.name, s.semantics)
+			fmt.Fprintf(out, "STRATEGY %s %s %s\n", s.name, s.semantics, s.mechanism)
 		}
 	case "once":
 		c, path := newCaller(args, false)

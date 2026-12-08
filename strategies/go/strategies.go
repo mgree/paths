@@ -19,22 +19,24 @@ type opener interface {
 	io.Closer
 }
 
-// A strategy has a name, the semantics that judge it, and a function that
-// prepares it for a root.
+// A strategy has a name, the semantics that judge it, the mechanism by which
+// it finds the file (see the protocol's list), and a function that prepares
+// it for a root.
 type strategy struct {
 	name      string
 	semantics string
+	mechanism string
 	prepare   func(root string) (opener, error)
 }
 
 var strategies = []strategy{
-	{"join", "beneath", newJoin},
-	{"evalsymlinks", "beneath", newEvalSymlinks},
-	{"os-root", "beneath", newOSRoot},
-	{"dir-fs", "beneath", newDirFS},
-	{"root-fs", "beneath", newRootFS},
-	{"securejoin", "in_root", newSecureJoin},
-	{"pathrs-lite", "in_root", newPathrsLite},
+	{"join", "beneath", "logical", newJoin},
+	{"evalsymlinks", "beneath", "resolve", newEvalSymlinks},
+	{"os-root", "beneath", "walk", newOSRoot},
+	{"dir-fs", "beneath", "logical", newDirFS},
+	{"root-fs", "beneath", "walk", newRootFS},
+	{"securejoin", "in_root", "resolve", newSecureJoin},
+	{"pathrs-lite", "in_root", "openat2", newPathrsLite},
 }
 
 func lookup(name string) (strategy, bool) {

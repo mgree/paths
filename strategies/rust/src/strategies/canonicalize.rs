@@ -16,7 +16,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
-use super::{Failure, Op, Refusal, Semantics, Strategy};
+use super::{Failure, Mechanism, Op, Refusal, Semantics, Strategy};
 
 pub struct Canonicalize {
     root: PathBuf,
@@ -25,6 +25,7 @@ pub struct Canonicalize {
 impl Strategy for Canonicalize {
     const NAME: &'static str = "canonicalize";
     const SEMANTICS: Semantics = Semantics::Beneath;
+    const MECHANISM: Mechanism = Mechanism::Resolve;
 
     fn prepare(root: &Path) -> io::Result<Self> {
         Ok(Canonicalize {

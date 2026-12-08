@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::{Failure, Op, Semantics, Strategy};
+use super::{Failure, Mechanism, Op, Semantics, Strategy};
 
 pub struct Join {
     root: PathBuf,
@@ -18,6 +18,7 @@ pub struct Join {
 impl Strategy for Join {
     const NAME: &'static str = "join";
     const SEMANTICS: Semantics = Semantics::Beneath;
+    const MECHANISM: Mechanism = Mechanism::Concat;
 
     fn prepare(root: &Path) -> io::Result<Self> {
         Ok(Join {

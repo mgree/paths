@@ -299,6 +299,7 @@ static void *prepare_in_root(const char *path) {
 const struct strategy walk_beneath = {
     .name = "walk-beneath",
     .semantics = BENEATH,
+    .mechanism = WALK,
     .unavailable = NULL,
     .how = NULL,
     .prepare = prepare_beneath,
@@ -309,6 +310,7 @@ const struct strategy walk_beneath = {
 const struct strategy walk_in_root = {
     .name = "walk-in-root",
     .semantics = IN_ROOT,
+    .mechanism = WALK,
     .unavailable = NULL,
     .how = NULL,
     .prepare = prepare_in_root,
