@@ -21,7 +21,10 @@ with color for each strategy's mechanism, as its driver's list gives it, and
 shape for its language. It needs counts from the same driver binaries as the
 benchmark session: the newest such file in results/raw or results/sessions,
 or one named with --syscalls. Without one, the module leaves the figure out
-and says so. The other figures draw one driver, named with --driver.
+and says so. The figures ratios-depth and ratios-working-set draw every
+driver with an entry in BASELINES: each strategy's time per call as a
+multiple of its own language's plain join, one panel per language. The
+other figures draw one driver, named with --driver.
 
 With no session named, the module draws the newest one in results/sessions.
 
@@ -33,6 +36,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html
+import itertools
 import json
 import math
 import random
@@ -42,7 +46,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import altair as alt
 import vl_convert as vlc
@@ -413,25 +417,22 @@ def headed(
 InsetGlyph = tuple[str, dict]
 
 
-def inset_key(
+def _inset_diameter(g: InsetGlyph) -> float:
+    mark, opts = g
+    return 16 if mark == "tick" else 2 * math.sqrt(opts.get("size", 60) / math.pi)
+
+
+def _inset_item_width(g: InsetGlyph, words: str) -> float:
+    return max(14, _inset_diameter(g)) + 4 + KEY_SMALL_CHAR_WIDTH * len(words)
+
+
+def _inset_layout(
     rows: list[tuple[str | None, list[tuple[InsetGlyph, str]]]],
-    right: float,
-    bottom: float,
-) -> list[alt.Chart]:
-    """Return the marks of a key drawn inside a plot, in a white box with a
-    hairline border whose bottom-right corner is at (right, bottom), in
-    pixels from the plot's top-left. Each row has an optional title, then
-    glyphs, each followed by its words. Everything is placed in pixels, so the
-    key doesn't touch the plot's scales."""
-    pad, gap, font = 8, 12, 10
-
-    def diameter(g: InsetGlyph) -> float:
-        mark, opts = g
-        return 16 if mark == "tick" else 2 * math.sqrt(opts.get("size", 60) / math.pi)
-
-    def item_width(g: InsetGlyph, words: str) -> float:
-        return max(14, diameter(g)) + 4 + KEY_SMALL_CHAR_WIDTH * len(words)
-
+) -> tuple[float, float, list[float], list[float]]:
+    """Return an inset key's width and height, in pixels, each row's height,
+    and the widths of the columns its untitled rows line up in."""
+    pad, gap = 8, 12
+    diameter, item_width = _inset_diameter, _inset_item_width
     heights = [max(16, *(diameter(g) + 4 for g, _ in items)) for _, items in rows]
     # The entries of rows without a title line up in columns, each as wide as
     # its widest entry.
@@ -451,7 +452,21 @@ def inset_key(
                 + sum(item_width(*i) + gap for i in items)
                 - gap
             )
-    box_w, box_h = max(widths) + 2 * pad, sum(heights) + 2 * pad
+    return max(widths) + 2 * pad, sum(heights) + 2 * pad, heights, column_widths
+
+
+def inset_key(
+    rows: list[tuple[str | None, list[tuple[InsetGlyph, str]]]],
+    right: float,
+    bottom: float,
+) -> list[alt.Chart]:
+    """Return the marks of a key drawn inside a plot, in a white box with a
+    hairline border whose bottom-right corner is at (right, bottom), in
+    pixels from the plot's top-left. Each row has an optional title, then
+    glyphs, each followed by its words. Everything is placed in pixels, so the
+    key doesn't touch the plot's scales."""
+    pad, gap, font = 8, 12, 10
+    box_w, box_h, heights, column_widths = _inset_layout(rows)
     left, top = right - box_w, bottom - box_h
 
     def at(x: float, y: float) -> alt.Chart:
@@ -476,7 +491,7 @@ def inset_key(
             x += KEY_SMALL_CHAR_WIDTH * len(title) + 6
         for i, ((mark, opts), words) in enumerate(items):
             start = x
-            w = max(14, diameter((mark, opts)))
+            w = max(14, _inset_diameter((mark, opts)))
             if mark == "tick":
                 marks.append(at(x + w / 2, middle).mark_tick(orient="vertical", size=14, **opts))
             else:
@@ -486,7 +501,7 @@ def inset_key(
                     text=words, align="left", baseline="middle", fontSize=font, color=SECONDARY_INK
                 )
             )
-            step = column_widths[i] if title is None else item_width((mark, opts), words)
+            step = column_widths[i] if title is None else _inset_item_width((mark, opts), words)
             x = start + step + gap
         y += h
     return marks
@@ -1120,102 +1135,151 @@ def count_rows(records: list[dict], driver: str) -> dict[tuple[str, int, str], d
         out[r["target"], r["cell"]["depth"], r["strategy"]] = {
             "per_call": sum(v["calls"] for _, v in by_name) / n,
             "calls": ", ".join(f"{name} {v['calls'] / n:g}" for name, v in by_name),
-            "readlinks": r["syscalls"].get("readlink", {"calls": 0})["calls"] / n,
         }
     return out
 
 
-def realpath_fit(rows: list[dict]) -> tuple[float, float, float] | None:
-    """Return a fit of realpath's time per call, with rows' per_call,
-    readlinks and ns, as a cost per system call plus a cost per path
-    component its readlinks resolve. Its i-th readlink resolves a prefix of i
-    components, so n readlinks resolve n(n + 1) / 2. The fit minimizes the
-    relative errors, so every depth counts alike, as on a log axis. Return the
-    two costs and the calls each lookup makes besides its readlinks, or None
-    if that number differs between rows, or there are too few rows to fit."""
-    others = {r["per_call"] - r["readlinks"] for r in rows}
-    if len(rows) < 2 or len(others) != 1:
-        return None
-    # Each row, divided by its time, gives one equation a u + b v = 1.
-    eqs = [
-        (r["per_call"] / r["ns"], r["readlinks"] * (r["readlinks"] + 1) / 2 / r["ns"]) for r in rows
-    ]
-    uu = sum(u * u for u, _ in eqs)
-    uv = sum(u * v for u, v in eqs)
-    vv = sum(v * v for _, v in eqs)
-    su = sum(u for u, _ in eqs)
-    sv = sum(v for _, v in eqs)
-    det = uu * vv - uv * uv
-    if det == 0:
-        return None
-    return (su * vv - sv * uv) / det, (sv * uu - su * uv) / det, others.pop()
+# A box in pixels from a plot's top-left: left, top, right, bottom.
+Box = tuple[float, float, float, float]
+# How tall a 10-point label is, in pixels.
+CALLS_LABEL_HEIGHT = 12
 
 
-def _calls_labels(picked: list[dict], x_domain: list[float], y_domain: list[float]) -> list[dict]:
+def _segment_hits_box(p: tuple[float, float], q: tuple[float, float], box: Box) -> bool:
+    """Return whether the segment from p to q passes through box, by clipping
+    it to the box's four sides in turn (the Liang-Barsky method)."""
+    left, top, right, bottom = box
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    lo, hi = 0.0, 1.0
+    for edge_p, edge_q in (
+        (-dx, p[0] - left),
+        (dx, right - p[0]),
+        (-dy, p[1] - top),
+        (dy, bottom - p[1]),
+    ):
+        if edge_p == 0:
+            if edge_q < 0:
+                return False
+            continue
+        t = edge_q / edge_p
+        if edge_p < 0:
+            lo = max(lo, t)
+        else:
+            hi = min(hi, t)
+        if lo > hi:
+            return False
+    return True
+
+
+def _boxes_overlap(a: Box, b: Box) -> bool:
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def _calls_labels(
+    picked: list[dict],
+    x_domain: list[float],
+    y_domain: list[float],
+    segments: list[tuple[tuple[float, float], tuple[float, float]]],
+    obstacles: list[Box],
+) -> list[dict]:
     """Return the labels for time_against_calls: where a language has more
     than one strategy of a mechanism, each is named at its deepest point.
     Points closer than CALLS_LABEL_GAP pixels share one label, since one hides
-    the other. A label near the right edge sits to its point's left, and
-    labels that would overlap are moved apart."""
+    the other.
+
+    Each label tries eight places around its point: right, left, above,
+    below, then the four corners. It stays inside the plot, off obstacles
+    (the boxes of the plot's key and its other text) and off labels already
+    placed. Among the places that do, it takes the one that covers the fewest
+    points, then crosses the fewest lines. segments are extra lines to avoid,
+    in pixels, beside the strategies' own."""
+    x_decades = math.log10(x_domain[1] / x_domain[0])
+    y_decades = math.log10(y_domain[1] / y_domain[0])
 
     def pixels(r: dict) -> tuple[float, float]:
-        def at(v: float, domain: list[float], size: float) -> float:
-            return math.log10(v / domain[0]) / math.log10(domain[1] / domain[0]) * size
+        return (
+            math.log10(r["x"] / x_domain[0]) / x_decades * CALLS_WIDTH,
+            CALLS_HEIGHT - math.log10(r["ns"] / y_domain[0]) / y_decades * CALLS_HEIGHT,
+        )
 
-        return at(r["x"], x_domain, CALLS_WIDTH), CALLS_HEIGHT - at(r["ns"], y_domain, CALLS_HEIGHT)
+    def radius(r: dict) -> float:
+        return math.sqrt(r["dot_size"] / math.pi)
 
-    deepest: dict[str, dict] = {}
+    by_line: dict[str, list[dict]] = defaultdict(list)
     for r in picked:
-        if r["line"] not in deepest or r["depth"] > deepest[r["line"]]["depth"]:
-            deepest[r["line"]] = r
+        by_line[r["line"]].append(r)
+    lines = [sorted(rs, key=lambda r: r["depth"]) for rs in by_line.values()]
+    segments = segments + [
+        (pixels(a), pixels(b)) for rs in lines for a, b in itertools.pairwise(rs)
+    ]
+    dots = []
+    for r in picked:
+        (px, py), d = pixels(r), radius(r)
+        dots.append((px - d, py - d, px + d, py + d))
+
+    deepest = {rs[0]["line"]: rs[-1] for rs in lines}
     groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for r in deepest.values():
         groups[r["driver"], r["mechanism"]].append(r)
-    labels = []
+    clusters: list[list[dict]] = []
     for group in groups.values():
         if len(group) < 2:
             continue
-        clusters: list[list[dict]] = []
+        mine: list[list[dict]] = []
         for r in group:
             near = next(
-                (c for c in clusters if math.dist(pixels(c[0]), pixels(r)) < CALLS_LABEL_GAP), None
+                (c for c in mine if math.dist(pixels(c[0]), pixels(r)) < CALLS_LABEL_GAP), None
             )
             if near is None:
-                clusters.append([r])
+                mine.append([r])
             else:
                 near.append(r)
-        for c in clusters:
-            px, py = pixels(max(c, key=lambda r: r["x"]))
-            text = ", ".join(r["strategy"] for r in c)
-            width = KEY_SMALL_CHAR_WIDTH * len(text)
-            right = px > CALLS_WIDTH * 0.8
-            left_edge = px - 10 - width if right else px + 10
-            labels.append(
-                {
-                    "x": max(r["x"] for r in c),
-                    "py": py,
-                    "span": (left_edge, left_edge + width),
-                    "text": text,
-                    "align": "right" if right else "left",
-                }
+        clusters += mine
+
+    placed: list[Box] = []
+    labels = []
+    for c in sorted(clusters, key=lambda c: pixels(c[0])[1]):
+        anchor = max(c, key=lambda r: r["x"])
+        (px, py), gap = pixels(anchor), radius(anchor) + 4
+        text = ", ".join(r["strategy"] for r in c)
+        w, h = KEY_SMALL_CHAR_WIDTH * len(text), CALLS_LABEL_HEIGHT
+        # Each place is the label's left edge and its middle.
+        diagonal = gap * 0.7
+        places = [
+            (px + gap, py),
+            (px - gap - w, py),
+            (px - w / 2, py - gap - h / 2),
+            (px - w / 2, py + gap + h / 2),
+            (px + diagonal, py - diagonal - h / 2),
+            (px + diagonal, py + diagonal + h / 2),
+            (px - diagonal - w, py - diagonal - h / 2),
+            (px - diagonal - w, py + diagonal + h / 2),
+        ]
+
+        def cost(i: int, places: list[tuple[float, float]] = places, w: float = w) -> float:
+            lx, ly = places[i]
+            box = (lx, ly - CALLS_LABEL_HEIGHT / 2, lx + w, ly + CALLS_LABEL_HEIGHT / 2)
+            inside = (
+                box[0] >= 0 and box[1] >= 0 and box[2] <= CALLS_WIDTH and box[3] <= CALLS_HEIGHT
             )
-    # Labels whose text would overlap are moved apart, the lower one down.
-    labels.sort(key=lambda t: t["py"])
-    for i, t in enumerate(labels):
-        for above in labels[:i]:
-            overlaps = t["span"][0] < above["span"][1] and above["span"][0] < t["span"][1]
-            if overlaps and t["py"] - above["py"] < CALLS_LABEL_GAP:
-                t["py"] = above["py"] + CALLS_LABEL_GAP
-    decades = math.log10(y_domain[1] / y_domain[0])
-    return [
-        {
-            "x": t["x"],
-            "ns": y_domain[0] * 10 ** ((CALLS_HEIGHT - t["py"]) / CALLS_HEIGHT * decades),
-            "text": t["text"],
-            "align": t["align"],
-        }
-        for t in labels
-    ]
+            return (
+                (0 if inside else 1000)
+                + 100 * sum(_boxes_overlap(box, b) for b in placed + obstacles)
+                + 10 * sum(_segment_hits_box(p, q, box) for p, q in segments)
+                + 50 * sum(_boxes_overlap(box, d) for d in dots)
+                + i  # earlier places win ties
+            )
+
+        lx, ly = places[min(range(len(places)), key=cost)]
+        placed.append((lx, ly - h / 2, lx + w, ly + h / 2))
+        labels.append(
+            {
+                "x": x_domain[0] * 10 ** (lx / CALLS_WIDTH * x_decades),
+                "ns": y_domain[0] * 10 ** ((CALLS_HEIGHT - ly) / CALLS_HEIGHT * y_decades),
+                "text": text,
+            }
+        )
+    return labels
 
 
 def time_against_calls(records: list[dict], counts: list[dict]) -> alt.LayerChart | alt.FacetChart:
@@ -1227,8 +1291,7 @@ def time_against_calls(records: list[dict], counts: list[dict]) -> alt.LayerChar
     mechanism, each is labeled at its deepest point.
 
     A dashed line marks a fixed cost per system call, fitted to C's walk, so a
-    strategy whose time grows only with its calls runs along it. A dashed
-    curve marks realpath_fit's fit to C's realpath. A -in-root strategy is
+    strategy whose time grows only with its calls runs along it. A -in-root strategy is
     left out where the driver has its -beneath twin, which costs the same, and
     openat2-walk is left out, since below PATH_MAX it runs the same code as
     openat2."""
@@ -1284,11 +1347,44 @@ def time_against_calls(records: list[dict], counts: list[dict]) -> alt.LayerChar
     # log axes.
     walk = [r for r in picked if r["driver"] == "c" and r["mechanism"] == "walk"]
     per_syscall = _geometric_mean([r["ns"] / r["per_call"] for r in walk]) if walk else None
-    realpath = [r for r in picked if r["driver"] == "c" and r["mechanism"] == "resolve"]
-    fit = realpath_fit(realpath)
 
     y_scale, y_axis = _log_scale([r["ns"] for r in picked])
-    labels = _calls_labels(picked, x_domain, y_scale.domain)
+    y_domain = y_scale.domain
+    assert isinstance(y_domain, list)
+
+    def pixels(x: float, ns: float) -> tuple[float, float]:
+        return (
+            math.log10(x / x_domain[0]) / math.log10(x_domain[1] / x_domain[0]) * CALLS_WIDTH,
+            CALLS_HEIGHT
+            - math.log10(ns / y_domain[0]) / math.log10(y_domain[1] / y_domain[0]) * CALLS_HEIGHT,
+        )
+
+    key_rows: list[tuple[str | None, list[tuple[InsetGlyph, str]]]] = [
+        ("depth", [(("point", {"filled": True, "size": a, "color": SECONDARY_INK}), str(d))
+                   for d, a in area.items()]),
+    ]  # fmt: skip
+    key_w, key_h, _, _ = _inset_layout(key_rows)
+    obstacles: list[Box] = [
+        (CALLS_WIDTH - 6 - key_w, CALLS_HEIGHT - 6 - key_h, CALLS_WIDTH - 6, CALLS_HEIGHT - 6)
+    ]
+    segments = []
+    # The reference line's ends and where its label goes, in calls.
+    walk_line: tuple[float, float, float, str] | None = None
+    if per_syscall is not None:
+        # The line runs across the part of the plot where it stays inside the
+        # time axis. Its label sits below it, just after its lower end, where
+        # the plot is empty.
+        lo = max(x_domain[0], y_domain[0] / per_syscall)
+        hi = min(x_domain[1], y_domain[1] / per_syscall)
+        walk_text = f"C's walk: {per_syscall:.0f} ns per system call"
+        walk_at = 2 * lo
+        segments.append((pixels(lo, lo * per_syscall), pixels(hi, hi * per_syscall)))
+        wx, wy = pixels(walk_at, walk_at * per_syscall)
+        obstacles.append(
+            (wx + 8, wy, wx + 8 + KEY_SMALL_CHAR_WIDTH * len(walk_text), wy + CALLS_LABEL_HEIGHT)
+        )
+        walk_line = (lo, hi, walk_at, walk_text)
+    labels = _calls_labels(picked, x_domain, y_domain, segments, obstacles)
     x = alt.X(
         "x:Q",
         scale=alt.Scale(type="log", domain=x_domain, nice=False),
@@ -1322,66 +1418,41 @@ def time_against_calls(records: list[dict], counts: list[dict]) -> alt.LayerChar
         ],
     )
     layers: list[alt.Chart] = []
-    if per_syscall is not None:
-        # The line runs across the part of the plot where it stays inside the
-        # time axis. Its label sits below it at its lower end, where the plot
-        # is empty.
-        lo = max(x_domain[0], y_scale.domain[0] / per_syscall)
-        hi = min(x_domain[1], y_scale.domain[1] / per_syscall)
+    if per_syscall is not None and walk_line is not None:
+        lo, hi, walk_at, walk_text = walk_line
         reference = alt.Chart(
             alt.Data(values=[{"x": c, "ns": c * per_syscall} for c in (lo, hi)])
         ).encode(x=x, y=y)
         layers.append(reference.mark_line(color=RULE_INK, strokeWidth=1, strokeDash=[4, 3]))
-        at = 2 * lo
         layers.append(
-            alt.Chart(alt.Data(values=[{"x": at, "ns": at * per_syscall}]))
+            alt.Chart(alt.Data(values=[{"x": walk_at, "ns": walk_at * per_syscall}]))
             .mark_text(align="left", baseline="top", dx=8, fontSize=10,
-                       color=SECONDARY_INK, text=f"C's walk: {per_syscall:.0f} ns per system call")
+                       color=SECONDARY_INK, text=walk_text)
             .encode(x=x, y=y)
         )  # fmt: skip
-    if fit is not None:
-        # The curve runs across realpath's counts.
-        per_call, per_component, others = fit
-        lo, hi = min(r["per_call"] for r in realpath), max(r["per_call"] for r in realpath)
-        steps = 40
-        curve = []
-        for i in range(steps + 1):
-            c = lo * (hi / lo) ** (i / steps)
-            n = c - others
-            curve.append({"x": c, "ns": per_call * c + per_component * n * (n + 1) / 2})
-        layers.append(
-            alt.Chart(alt.Data(values=curve))
-            .mark_line(color=RULE_INK, strokeWidth=1, strokeDash=[4, 3])
-            .encode(x=x, y=y)
-        )
-    sides: list[tuple[Literal["left", "right"], int]] = [("left", 10), ("right", -10)]
-    texts = [
-        alt.Chart(alt.Data(values=[t for t in labels if t["align"] == align]))
-        .mark_text(align=align, baseline="middle", dx=dx, fontSize=10, color=SECONDARY_INK)
-        .encode(x=x, y=y, text="text:N")
-        for align, dx in sides
-    ]
-    inset = inset_key(
-        [
-            ("depth", [(("point", {"filled": True, "size": a, "color": SECONDARY_INK}), str(d))
-                       for d, a in area.items()]),
-        ],
-        right=CALLS_WIDTH - 6,
-        bottom=CALLS_HEIGHT - 6,
-    )  # fmt: skip
+    # Each label's x and ns are its left edge and its middle. A white outline
+    # under each label's text keeps lines that pass behind it from cutting
+    # through its letters.
+    label_at = alt.Chart(alt.Data(values=labels)).encode(x=x, y=y, text="text:N")
+    texts = alt.layer(
+        label_at.mark_text(
+            align="left",
+            baseline="middle",
+            fontSize=10,
+            stroke=BOX_FILL,
+            strokeWidth=3,
+            strokeJoin="round",
+        ),
+        label_at.mark_text(align="left", baseline="middle", fontSize=10, color=SECONDARY_INK),
+    )
+    inset = inset_key(key_rows, right=CALLS_WIDTH - 6, bottom=CALLS_HEIGHT - 6)
     subtitle = [
         f"one point per depth, {CALLS_TARGET}, working set half the L3;"
         " strategies that make the same calls are drawn a few pixels apart",
         "-in-root twins and openat2-walk are left out: below PATH_MAX they cost what"
         " their -beneath twins and openat2 do",
     ]
-    if fit is not None:
-        per_call, per_component, _ = fit
-        subtitle.append(
-            f"curve: C's realpath, {per_call:.0f} ns per system call"
-            f" + {per_component:.0f} ns per component its readlinks resolve"
-        )
-    return alt.layer(*layers, lines, points, *texts, *inset).properties(
+    return alt.layer(*layers, lines, points, texts, *inset).properties(
         width=CALLS_WIDTH,
         height=CALLS_HEIGHT,
         title=alt.Title(
@@ -1441,6 +1512,187 @@ def find_correctness(header: dict) -> str:
     if same(recorded):
         return str(recorded)
     return f"{recorded} (missing, or changed since the session read it)"
+
+
+# --- each language against its own join --------------------------------------
+
+# Each driver's baseline: the plain join a program in that language writes
+# when it doesn't think about escapes. The figures divide each of the
+# driver's strategies by it, so that what the language itself costs (its
+# runtime, how it makes system calls) cancels out.
+BASELINES = {"c": "string-concat", "rust": "join", "go": "join", "python": "join"}
+RATIOS_PANEL_WIDTH = 170
+RATIOS_HEIGHT = 300
+# The room to the right of each panel for its lines' labels, in pixels.
+RATIOS_LABEL_ROOM = 96
+# Labels closer than this, in pixels, are moved apart.
+RATIOS_LABEL_GAP = 11
+RATIOS_POINT_SIZE = 28
+
+
+def ratio_rows(records: list[dict], sweep_of: Callable[[list[dict]], Sweep]) -> list[dict]:
+    """Return a row for each strategy of each driver with a baseline, on each
+    target at each level of the sweep that sweep_of picks: its geometric
+    mean over its baseline's, on the same target in the same cell. A -in-root
+    strategy is left out, as sweep_of leaves it out, and so is openat2-walk,
+    which below PATH_MAX runs the same code as openat2."""
+    out = []
+    for d in records[0]["drivers"]:
+        baseline = BASELINES.get(d["name"])
+        if baseline is None:
+            continue
+        sweep = sweep_of(rows(records, d["name"]))
+        base = {(r["target"], r["cell"]): r for r in sweep.rows if r["strategy"] == baseline}
+        for r in sweep.rows:
+            mechanism = d["mechanisms"][r["strategy"]]
+            if r["strategy"] == baseline or mechanism == "openat2-walk":
+                continue
+            out.append(
+                {
+                    "driver": d["name"],
+                    "baseline": baseline,
+                    "strategy": r["strategy"],
+                    "mechanism": mechanism,
+                    "target": r["target"],
+                    "level": sweep.level(r),
+                    "levels": sweep.levels,
+                    "measure": sweep.measure,
+                    "name": sweep.name,
+                    "fixed": sweep.fixed,
+                    "outcome": r["outcome"],
+                    "ratio": r["geomean"] / base[r["target"], r["cell"]]["geomean"],
+                }
+            )
+    return out
+
+
+def _ratio_labels(lines: dict[str, float], domain: list[float]) -> list[dict]:
+    """Return a label for each line, given its ratio at the sweep's last
+    level: at that height, unless it would overlap the label above it, in
+    which case it moves down."""
+
+    def py(v: float) -> float:
+        return RATIOS_HEIGHT * (1 - math.log(v / domain[0]) / math.log(domain[1] / domain[0]))
+
+    labels = sorted(({"text": s, "py": py(v)} for s, v in lines.items()), key=lambda t: t["py"])
+    for above, t in itertools.pairwise(labels):
+        t["py"] = max(t["py"], above["py"] + RATIOS_LABEL_GAP)
+    return labels
+
+
+def language_ratios(
+    records: list[dict], sweep_of: Callable[[list[dict]], Sweep]
+) -> alt.HConcatChart:
+    """Return a panel for each language: each of its strategies' time per
+    call, as a multiple of its own baseline's, at each level of a sweep. A
+    line joins the geometric mean of the two targets' ratios at each level,
+    and a point marks each target's own; the targets' ratios differ by a few
+    percent at most. Color gives the mechanism, as in the syscalls figure.
+    Every panel shares one log scale, so panels compare directly."""
+    picked = ratio_rows(records, sweep_of)
+    levels, measure, name, fixed = (picked[0][k] for k in ("levels", "measure", "name", "fixed"))
+    lines = [
+        {**group[0], "ratio": _geometric_mean([r["ratio"] for r in group])}
+        for group in _group(picked, ("driver", "strategy", "level")).values()
+    ]
+    domain = _log_domain([1.0] + [r["ratio"] for r in picked])
+    ticks = [
+        t for t in (0.5, 0.8, 1, 1.5, 2, 3, 5, 8, 12, 20, 30, 50) if domain[0] <= t <= domain[1]
+    ]
+    y_scale = alt.Scale(type="log", domain=domain, nice=False)
+
+    def y_for(title: str | None) -> alt.Y:
+        axis = alt.Axis(values=ticks, format="~g", labelExpr="'×' + datum.label", title=title)
+        return alt.Y("ratio:Q", scale=y_scale, axis=axis)
+
+    x = alt.X(
+        "level:N",
+        sort=levels,
+        scale=alt.Scale(domain=levels, padding=0.3),
+        axis=alt.Axis(labelExpr=LINE_BREAKS, labelAngle=0),
+        title=measure,
+    )
+    mechanisms = [m for m in MECHANISMS if any(r["mechanism"] == m for r in picked)]
+    color = alt.Color(
+        "mechanism:N",
+        scale=alt.Scale(domain=list(MECHANISMS), range=list(MECHANISMS.values())),
+        legend=alt.Legend(title="mechanism", values=mechanisms),
+    )
+    shape = alt.Shape(
+        "target:N",
+        scale=alt.Scale(domain=TARGETS, range=TARGET_SHAPES),
+        legend=alt.Legend(title="filesystem"),
+    )
+    tooltip = [
+        "driver:N",
+        "strategy:N",
+        "mechanism:N",
+        "target:N",
+        "level:N",
+        alt.Tooltip("ratio:Q", format=".2f", title="multiple of the baseline"),
+    ]
+    panels = []
+    for i, driver in enumerate(dict.fromkeys(r["driver"] for r in picked)):
+        # Only the first panel names the shared axis.
+        y = y_for("time per call as a multiple of the language's join" if i == 0 else None)
+        mine = [r for r in lines if r["driver"] == driver]
+        baseline = mine[0]["baseline"]
+        last = {r["strategy"]: r["ratio"] for r in mine if r["level"] == levels[-1]}
+        labels = _ratio_labels({f"{baseline} (×1)": 1.0, **last}, domain)
+        for t in labels:
+            t["ratio"] = domain[0] * (domain[1] / domain[0]) ** (1 - t["py"] / RATIOS_HEIGHT)
+            t["level"] = levels[-1]
+        rule = (
+            alt.Chart(alt.Data(values=[{"ratio": 1.0}]))
+            .mark_rule(color=RULE_INK, strokeWidth=1.5)
+            .encode(y=y)
+        )
+        line = (
+            alt.Chart(alt.Data(values=mine))
+            .mark_line(strokeWidth=1.5)
+            .encode(x=x, y=y, color=color, detail="strategy:N")
+        )
+        points = (
+            alt.Chart(alt.Data(values=[r for r in picked if r["driver"] == driver]))
+            .mark_point(filled=True, opacity=1, size=RATIOS_POINT_SIZE)
+            .encode(x=x, y=y, color=color, shape=shape, tooltip=tooltip)
+        )
+        text = (
+            alt.Chart(alt.Data(values=labels))
+            .mark_text(align="left", baseline="middle", dx=10, fontSize=10, color=SECONDARY_INK)
+            .encode(x=x, y=y, text="text:N")
+        )
+        panels.append(
+            alt.layer(rule, line, points, text).properties(
+                width=RATIOS_PANEL_WIDTH,
+                height=RATIOS_HEIGHT,
+                title=alt.Title(driver, subtitle=f"×1: {baseline}", anchor="start"),
+            )
+        )
+    return (
+        alt.hconcat(*panels, spacing=RATIOS_LABEL_ROOM)
+        .resolve_scale(y="shared")
+        .properties(
+            title=alt.Title(
+                f"Each strategy against its own language's join, by {name}",
+                subtitle=[
+                    f"{fixed}; time per call is the geometric mean of the calls;"
+                    " the line joins the mean of the two filesystems",
+                    "-in-root twins and openat2-walk are left out: below PATH_MAX they cost"
+                    " what their -beneath twins and openat2 do",
+                ],
+                anchor="start",
+            )
+        )
+    )
+
+
+def _group(rows: list[dict], keys: tuple[str, ...]) -> dict[tuple, list[dict]]:
+    """Return rows grouped by their values of keys, in the order they first appear."""
+    out: dict[tuple, list[dict]] = defaultdict(list)
+    for r in rows:
+        out[tuple(r[k] for k in keys)].append(r)
+    return out
 
 
 # --- output --------------------------------------------------------------------
@@ -1560,6 +1812,8 @@ def main(argv: list[str] | None = None) -> None:
                         file=sys.stderr,
                     )
             charts["syscalls"] = partial(time_against_calls, records, counts)
+    charts["ratios-depth"] = partial(language_ratios, records, depth_sweep)
+    charts["ratios-working-set"] = partial(language_ratios, records, working_set_sweep)
     # The names are right-aligned, so the paths after them line up.
     width = max(len(what) for what in sources) + 1
     for what, where in sources.items():
