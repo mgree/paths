@@ -33,11 +33,12 @@ as future ones will, so it improves as sessions accumulate.
 With no sessions named, it uses every session in results/sessions.
 
 Every session must qualify (harness.qualify), and all of them must have run
-on the same machine set up the same way: the same guaranteed CPU frequency,
-kernel and boot options, CPU, pinning and caches, CPU driver and governor,
-and ASLR. A session that differs in any of these measures a different
-machine, and the module refuses to mix it in rather than count the
-difference as spread between sessions.
+the same drivers, file for file, on the same machine set up the same way:
+the same guaranteed CPU frequency, kernel and boot options, CPU, pinning and
+caches, CPU driver and governor, and ASLR. A session that differs in any of
+these measures different code or a different machine, and the module
+refuses to mix it in rather than count the difference as spread between
+sessions. Sessions from different commits mix if their drivers are the same.
 """
 
 from __future__ import annotations
@@ -89,11 +90,13 @@ def t_975(df: int) -> float:
 
 
 def setup(records: list[dict]) -> dict:
-    """Return how a qualifying session's machine was set up: the fields of
-    MACHINE_FIELDS, the CPU and caches it was pinned to, and the frequency the
-    firmware guaranteed that CPU, which qualifying makes one per session."""
+    """Return what a qualifying session ran and how its machine was set up:
+    the hash of each file each driver ran, the fields of MACHINE_FIELDS, the
+    CPU and caches it was pinned to, and the frequency the firmware
+    guaranteed that CPU, which qualifying makes one per session."""
     header = records[0]
-    out = {k: header["machine"].get(k) for k in MACHINE_FIELDS}
+    out: dict = {f"{d['name']} driver": d["sha256"] for d in header["drivers"]}
+    out |= {k: header["machine"].get(k) for k in MACHINE_FIELDS}
     out["pinned_to"] = header["pinned_to"]
     out["guaranteed_khz"] = next(
         (base_khz(r) for r in records if r["kind"] == "run" and not r["failure"]), None
@@ -102,14 +105,14 @@ def setup(records: list[dict]) -> dict:
 
 
 def differences(sessions: list[list[dict]], names: list[str]) -> list[str]:
-    """Return a line for each part of the machine's setup that isn't the same
-    in every session, naming each value and the sessions that had it."""
+    """Return a line for each part of setup that isn't the same in every
+    session, naming each value and the sessions that had it."""
     setups = [setup(records) for records in sessions]
     found = []
-    for field in setups[0]:
+    for field in dict.fromkeys(k for s in setups for k in s):
         by_value: dict[str, list[str]] = defaultdict(list)
         for name, s in zip(names, setups, strict=True):
-            by_value[json.dumps(s[field], sort_keys=True)].append(name)
+            by_value[json.dumps(s.get(field), sort_keys=True)].append(name)
         if len(by_value) > 1:
             found.append(
                 f"{field} differs: "
@@ -255,17 +258,10 @@ def main(argv: list[str] | None = None) -> None:
     found = differences(sessions, [f.name for f in files])
     if found:
         raise SystemExit(
-            "The sessions didn't run on the same machine setup:\n"
+            "The sessions didn't run the same drivers on the same machine setup:\n"
             + "\n".join(f"  {why}" for why in found)
         )
-    commits = {records[0]["commit"] for records in sessions}
     print(f"{len(files)} session(s): " + ", ".join(f.name for f in files), file=sys.stderr)
-    if len(commits) > 1:
-        print(
-            f"The sessions ran {len(commits)} different commits; a change to a strategy between"
-            " them would show up as spread between sessions.",
-            file=sys.stderr,
-        )
     if len(sessions) == 1:
         print(
             "One session: the intervals show only how runs vary within it, not how sessions vary.",

@@ -38,6 +38,9 @@ memcheck = false  # memcheck reports errors in the Go runtime on every run
 # PATH, which is the one the driver runs on.
 build = [["make", "-s", "-C", "strategies/python"]]
 command = ["strategies/python/driver.py"]  # runs the python3 on PATH; serves correctness runs too
+# The modules driver.py imports, and the libpathrs its libpathrs strategy
+# opens, which the build makes.
+sources = ["strategies/python/*.py", "strategies/python/build/pathrs-*/target/release/libpathrs.so"]
 platforms = ["linux"]  # the walk needs O_PATH
 
 [python.valgrind]

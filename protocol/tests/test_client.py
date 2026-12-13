@@ -199,3 +199,26 @@ def test_a_driver_that_exits_instead_of_stopping_fails_at_once(tmp_path):
     )
     assert run.failure is not None and "status 3" in run.failure
     assert time.monotonic() - start < 5
+
+
+def test_the_python_drivers_hashes_cover_the_code_it_loads():
+    python = next(d for d in client.load_drivers() if d.name == "python")
+    client.build(python)
+    hashed = {Path(p).name for p in client.hashes(python.command, python.sources)}
+    assert {"driver.py", "walk.py", "strategy.py", "idioms.py", "libpathrs.py"} <= hashed
+    assert "libpathrs.so" in hashed
+
+
+def test_the_hashes_cover_the_c_drivers_libc_and_the_python_drivers_interpreter():
+    drivers = {d.name: d for d in client.load_drivers()}
+    client.build(drivers["c"])
+    c = drivers["c"]
+    assert any(Path(p).name == "libc.so.6" for p in client.hashes(c.command, c.sources))
+    py = drivers["python"]
+    client.build(py)
+    assert any(Path(p).name.startswith("python3") for p in client.hashes(py.command, py.sources))
+
+
+def test_a_source_pattern_that_matches_nothing_is_an_error():
+    with pytest.raises(ValueError, match="matches no file"):
+        client.hashes(("strategies/python/driver.py",), ("strategies/python/*.pyx",))

@@ -258,6 +258,14 @@ platforms = ["linux"]
 - `build` (optional) is a list of commands, run in order from the repository
   root before the driver is used. Each command should do nothing when its build
   is up to date, because the runner and the tests run them often.
+- `sources` (optional) is a list of patterns, relative to the repository
+  root, naming other files the driver runs, such as the modules a script
+  imports or a library it opens while it runs. The runner and the harness
+  record a hash of each matching file, each file in the command, the
+  interpreter a script's `#!` line names, and the shared libraries each
+  binary loads at startup, such as libc, so a result can be traced to
+  exactly the code that produced it. A compiled driver needs none, since its
+  binary and the libraries it loads at startup hold its code.
 - `valgrind` (optional) is a table that says how the correctness runner's
   valgrind mode runs the driver. That mode always checks for leaked
   descriptors.

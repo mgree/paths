@@ -5,7 +5,7 @@
 #
 # depth is the number of directories on each request's path, which ends in a
 # target file. working_set names how many distinct entries the requests touch,
-# as a share of the pinned CPU's caches: harness/bench.py's WorkingSet defines
+# as a share of the pinned CPU's caches: harness/trees.py's WorkingSet defines
 # the names. names, if given, is one byte length for every name; otherwise
 # names follow the surveyed lengths. fixture names the correctness fixture
 # whose tree has the cell's shape. Every strategy is timed on every cell, and

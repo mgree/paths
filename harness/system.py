@@ -53,6 +53,23 @@ def in_bench_cgroup() -> bool:
     return cgroup == f"0::/{CGROUP_NAME}"
 
 
+def cpu_list(text: str) -> list[int]:
+    """Return the CPUs a kernel CPU list such as "4-5,10-11" names."""
+    cpus = []
+    for part in text.strip().split(","):
+        lo, _, hi = part.partition("-")
+        cpus += range(int(lo), int(hi or lo) + 1)
+    return cpus
+
+
+def bench_cpu() -> int:
+    """Return the CPU a benchmark in bench mode pins itself to: the lowest of
+    the CPUs bench mode set aside for the cgroup paths-bench. Bench mode must
+    be on."""
+    path = Path("/sys/fs/cgroup") / CGROUP_NAME / "cpuset.cpus.effective"
+    return min(cpu_list(path.read_text()))
+
+
 def _pyperf_commit() -> dict:
     """Return the repository and commit pyperf was installed from. pyperf's own
     metadata gives only its version number, which doesn't change between

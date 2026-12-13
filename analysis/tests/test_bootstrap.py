@@ -2,7 +2,7 @@
 known. They check that the intervals respond to how runs and sessions vary,
 that a slowdown shared by a strategy and its baseline cancels, that every
 session counts the same, and that sessions from differently set-up machines
-are told apart."""
+or that ran different drivers are told apart."""
 
 import math
 import random
@@ -30,18 +30,21 @@ def session(
     fails: tuple[str, ...] = (),
     khz: int = 2_600_000,
     machine: dict | None = None,
+    driver_sha: str = "a",
 ) -> list[dict]:
     """Return the records of a session of the C driver on one cell and target,
     with times giving each strategy's runs, one bucket's lower edge each, in
     nanoseconds. Lower edges that are powers of two times one number make
     geometric means in exactly the same proportions. khz is the frequency the
-    firmware guaranteed, and machine replaces fields of MACHINE."""
+    firmware guaranteed, machine replaces fields of MACHINE, and driver_sha
+    is the driver's hash."""
     cell = {**CELL, "fails": {"c": {s: "fails" for s in fails}}}
     header = {
         "kind": "header",
         "commit": "x",
         "cells": [cell],
         "machine": {**MACHINE, **(machine or {})},
+        "drivers": [{"name": "c", "sha256": {"driver": driver_sha}}],
         "pinned_to": {"cpu": 4},
     }
     records: list[dict] = [header]
@@ -123,7 +126,7 @@ def test_a_ratio_missing_from_a_session_is_left_out_and_named():
     assert missing == [("c", "tmpfs", NAME, "realpath")]
 
 
-def test_sessions_from_differently_set_up_machines_are_told_apart():
+def test_sessions_with_different_machines_or_drivers_are_told_apart():
     times = {"string-concat": [1024], "walk-beneath": [2048]}
     base = session(times)
     assert bootstrap.differences([base, session(times)], ["a", "b"]) == []
@@ -133,3 +136,6 @@ def test_sessions_from_differently_set_up_machines_are_told_apart():
     newer = session(times, machine={"platform": "Linux-7.3.7"})
     (line,) = bootstrap.differences([base, newer], ["a", "b"])
     assert line.startswith("platform differs")
+    rebuilt = session(times, driver_sha="b")
+    (line,) = bootstrap.differences([base, rebuilt], ["a", "b"])
+    assert line.startswith("c driver differs")

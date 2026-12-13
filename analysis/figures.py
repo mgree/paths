@@ -1467,21 +1467,34 @@ def entry(header: dict, driver: str) -> dict | None:
     return next((d for d in header["drivers"] if d["name"] == driver), None)
 
 
-def find_counts(drivers: list[dict]) -> Path | None:
-    """Return the newest finished file of counts made with the same binaries
-    as drivers, the entries in a bench session's header, or None."""
-    files = sorted(
+def find_counts(session: Path, header: dict) -> Path | None:
+    """Return the finished file of counts that best fits the bench session in
+    session, whose header is header, or None. The counts must be from the
+    session's driver binaries. Of those, it prefers the counts harness.session
+    made alongside the session, which share its timestamp; then the newest
+    counts from the session's seed, which counted the same requests; then the
+    newest of any."""
+    stamp = session.name.removeprefix("bench-")
+    fitting = []
+    for f in sorted(
         (f for d in COUNTS_DIRS for f in d.glob("syscalls-*.jsonl")),
         key=lambda f: f.name,
         reverse=True,
-    )
-    for f in files:
+    ):
         lines = f.read_text().splitlines()
         if not lines or json.loads(lines[-1])["kind"] != "end":
             continue
-        header = json.loads(lines[0])
-        if all(same_binary(header, d) for d in drivers):
-            return f
+        counted = json.loads(lines[0])
+        if all(same_binary(counted, d) for d in header["drivers"]):
+            fitting.append((f, counted))
+    for fits in (
+        lambda f, _: f.name == f"syscalls-{stamp}",
+        lambda _, c: c["options"]["seed"] == header["options"]["seed"],
+        lambda _, __: True,
+    ):
+        for f, counted in fitting:
+            if fits(f, counted):
+                return f
     return None
 
 
@@ -1799,7 +1812,7 @@ def main(argv: list[str] | None = None) -> None:
     for name, draw in FIGURES.items():
         charts[name] = partial(draw, data)
         if name == "depth-scaling":
-            counts_file = args.syscalls or find_counts(records[0]["drivers"])
+            counts_file = args.syscalls or find_counts(args.session, records[0])
             if counts_file is None:
                 sources["system-call counts"] = "none from this session's driver binaries"
                 continue

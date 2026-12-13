@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import argparse
 import functools
-import hashlib
 import json
 import math
 import multiprocessing
@@ -510,19 +509,21 @@ def _run_races(ctx: BaseContext, races: list[Task], jobs: int) -> Iterator[tuple
 
 
 def header(
-    started: datetime, tasks: list[Task], options: dict, how: dict[str, dict[str, str]]
+    started: datetime,
+    tasks: list[Task],
+    options: dict,
+    how: dict[str, dict[str, str]],
+    sources: dict[str, tuple[str, ...]],
 ) -> dict:
     """The first line of a results file: when the run started, the code and host
-    it ran on, its options, the command each driver ran with, and how each
+    it ran on, its options, the command each driver ran with and a hash of
+    each file it runs (client.hashes), and how each
     strategy that depends on the host runs on this one. The commands come from
     the tasks themselves, so they are what actually ran."""
 
     def git(*args: str) -> str:
         r = subprocess.run(["git", *args], cwd=client.REPO, capture_output=True, text=True)
         return r.stdout.strip()
-
-    def sha256(path: str) -> str:
-        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
     commands = {t.driver: t.command for t in tasks}
     return {
@@ -537,7 +538,7 @@ def header(
         "drivers": {
             name: {
                 "command": list(command),
-                "sha256": {a: sha256(a) for a in command if os.path.isfile(a)},
+                "sha256": client.hashes(command, sources[name]),
             }
             for name, command in commands.items()
         },
@@ -639,7 +640,13 @@ def main(argv: list[str] | None = None) -> int:
     results = []
     with out.open("w") as f:
         how = {name: {s.name: s.how for s in ss if s.how} for name, ss in listed.items()}
-        f.write(json.dumps(header(started, tasks, vars(args), how), default=str) + "\n")
+        f.write(
+            json.dumps(
+                header(started, tasks, vars(args), how, {d.name: d.sources for d in drivers}),
+                default=str,
+            )
+            + "\n"
+        )
         retry_timeout = timedelta(seconds=args.retry_timeout)
         with Progress(len(tasks), "checked") as progress:
             for r in run_all(tasks, args.jobs, retry_timeout):

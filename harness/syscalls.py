@@ -1,7 +1,9 @@
 """This module counts the system calls each strategy makes per call, on the
 cells of the benchmark's sweeps, and writes the counts to a JSONL file. It
-builds the same trees and requests as harness/bench.py, from the same seed,
-and counts each driver's strategies on each cell and target with strace.
+builds the same trees and requests as harness.bench, from the same seed
+(harness.trees), or, given --trees, uses trees another process built, as
+bench does. It counts each driver's strategies on each cell and target with
+strace.
 
 Counts don't depend on timing, so this needs no bench mode, and the counts
 run at once, one for each CPU this process may use. Each strategy runs
@@ -36,7 +38,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from common.text import plural
-from harness import bench, system
+from harness import results, system, trees
 from protocol import client
 
 # Under strace a call takes far longer than when timed, so the timeout allows
@@ -84,7 +86,7 @@ def parse_summary(text: str) -> Counts:
     return counts
 
 
-def count(driver: client.Driver, strategy: str, built: bench.Built) -> tuple[client.Run, Counts]:
+def count(driver: client.Driver, strategy: str, built: trees.Built) -> tuple[client.Run, Counts]:
     """Run strategy on built's requests, making one warm-up pass and one
     measured pass, and count the measured pass's system calls. Return the run
     and the counts."""
@@ -159,21 +161,31 @@ def main(argv: list[str] | None = None) -> None:
         "--driver", action="append", help="count only this driver (repeatable; default: all)"
     )
     p.add_argument("--strategy", action="append", help="count only this strategy (repeatable)")
-    p.add_argument("--target", action="append", choices=list(bench.TARGETS), help="(repeatable)")
+    p.add_argument("--target", action="append", choices=list(trees.TARGETS), help="(repeatable)")
     p.add_argument("--seed", type=int, default=1, help="the seed the trees are built from")
-    p.add_argument("--sweeps", type=Path, default=bench.SWEEPS, help="the sweeps to count")
+    p.add_argument("--sweeps", type=Path, default=trees.SWEEPS, help="the sweeps to count")
     p.add_argument(
         "--out", type=Path, help="results file (default: results/raw/syscalls-<time>.jsonl)"
     )
     p.add_argument("--no-build", action="store_true", help="do not build the drivers first")
+    p.add_argument(
+        "--trees",
+        type=Path,
+        help="count on the trees this manifest names (trees.write_manifest), instead of building "
+        "them; they must be the trees this would build",
+    )
     args = p.parse_args(argv)
 
     if shutil.which("strace") is None:
         p.error("strace isn't installed")
     started = system.utc_now()
     machine = system.describe(pinned=False)
-    # The trees are sized from the caches of the CPU bench mode pins to, the
-    # lowest one this process may use, so they match a bench session's.
+    # The trees are sized from the caches of the lowest CPU this process may
+    # use: this builds its trees from them, or, given --trees, checks that the
+    # trees it is given are sized for caches of the same size. Inside bench
+    # mode's cgroup, that CPU is the one harness.bench pins to. Outside it, as
+    # when harness.session runs this, it is another CPU, whose caches are the
+    # same size on a machine whose cores are alike.
     cpu = min(os.sched_getaffinity(0))
     caches = system.caches(cpu)
 
@@ -197,37 +209,41 @@ def main(argv: list[str] | None = None) -> None:
         ]
         for d in drivers
     }  # fmt: skip
-    targets = args.target or list(bench.TARGETS)
-    sweeps = bench.load_sweeps(args.sweeps)
+    targets = args.target or list(trees.TARGETS)
+    sweeps = trees.load_sweeps(args.sweeps)
     cells = list(dict.fromkeys(c for cs in sweeps.values() for c in cs))
     strace_version = subprocess.run(
         ["strace", "--version"], capture_output=True, text=True, check=True
     ).stdout.splitlines()[0]
 
     stamp = started.replace("-", "").replace(":", "")
-    out_path = args.out or bench.RESULTS / f"syscalls-{stamp}.jsonl"
+    out_path = args.out or results.RESULTS / f"syscalls-{stamp}.jsonl"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     failed: list[tuple[str, client.Run]] = []
     with ExitStack() as stack:
-        built, described = bench.build_trees(cells, targets, caches, args.seed, stack)
+        if args.trees:
+            built, described = trees.read_manifest(args.trees, args.seed, targets, caches, cells)
+        else:
+            built, described = trees.build(cells, targets, caches, args.seed, stack)
         out = stack.enter_context(open(out_path, "x"))
-        bench._write(
+        results.write_record(
             out,
             {
                 "kind": "header",
                 "started": started,
-                "commit": bench._git("rev-parse", "HEAD"),
-                "dirty": bool(bench._git("status", "--porcelain")),
+                "commit": results.git("rev-parse", "HEAD"),
+                "dirty": bool(results.git("status", "--porcelain")),
                 "machine": machine,
                 "caches": caches,
+                "trees": str(args.trees) if args.trees else None,
                 "strace": strace_version,
                 "drivers": [
-                    bench.driver_entry(d, offered[d.name], chosen[d.name]) for d in drivers
+                    results.driver_entry(d, offered[d.name], chosen[d.name]) for d in drivers
                 ],
                 "options": {
                     "targets": targets,
                     "seed": args.seed,
-                    "bytes_per_dentry": bench.BYTES_PER_DENTRY,
+                    "bytes_per_dentry": trees.BYTES_PER_DENTRY,
                 },
                 "cells": [{**asdict(c), **described[c]} for c in cells],
                 "sweeps": {name: [asdict(c) for c in cs] for name, cs in sweeps.items()},
@@ -237,12 +253,12 @@ def main(argv: list[str] | None = None) -> None:
         # map gives the results in the jobs' order, so the file's order
         # doesn't depend on which run finishes first.
         with ThreadPoolExecutor(max_workers=len(os.sched_getaffinity(0))) as pool:
-            results = pool.map(lambda job: count(job[1], job[2].name, job[0]), jobs)
-            for i, ((b, d, s), (run, counts)) in enumerate(zip(jobs, results, strict=True), 1):
+            counted = pool.map(lambda job: count(job[1], job[2].name, job[0]), jobs)
+            for i, ((b, d, s), (run, counts)) in enumerate(zip(jobs, counted, strict=True), 1):
                 what = f"{b.target} {b.cell} {d.name} {s.name}"
                 if run.failure:
                     failed.append((what, run))
-                bench._write(
+                results.write_record(
                     out,
                     {
                         "kind": "count",
@@ -269,7 +285,7 @@ def main(argv: list[str] | None = None) -> None:
                     f"{run.failure or describe(counts, b.n_requests)}",
                     file=sys.stderr,
                 )
-        bench._write(out, {"kind": "end", "finished": system.utc_now()})
+        results.write_record(out, {"kind": "end", "finished": system.utc_now()})
     print(out_path)
     if failed:
         print(f"\n{plural(len(failed), 'run')} failed:", file=sys.stderr)

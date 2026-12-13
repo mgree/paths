@@ -8,8 +8,10 @@ and any exit status but 0, is a driver failure, never an outcome.
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -66,6 +68,7 @@ class Driver:
     platforms: tuple[str, ...]
     valgrind_command: tuple[str, ...]  # for the correctness runner's valgrind mode
     memcheck: bool  # whether that mode checks memory as well as descriptors
+    sources: tuple[str, ...] = ()  # patterns of other files the driver runs
 
     def runs_here(self) -> bool:
         return any(sys.platform.startswith(p) for p in self.platforms)
@@ -91,6 +94,9 @@ def load_drivers(path: Path = REGISTRY) -> list[Driver]:
             )
         command = tuple(t["command"])
         valgrind = t.get("valgrind", {})
+        sources = t.get("sources", [])
+        if not all(isinstance(s, str) for s in sources):
+            raise ValueError(f"{path}: [{name}] sources must be a list of strings")
         drivers.append(
             Driver(
                 name=name,
@@ -100,6 +106,7 @@ def load_drivers(path: Path = REGISTRY) -> list[Driver]:
                 platforms=tuple(t["platforms"]),
                 valgrind_command=tuple(valgrind.get("command", command)),
                 memcheck=valgrind.get("memcheck", True),
+                sources=tuple(sources),
             )
         )
     return drivers
@@ -128,6 +135,61 @@ def run_build(command: list[str] | tuple[str, ...]) -> None:
 def build(driver: Driver) -> None:
     for command in driver.build:
         run_build(command)
+
+
+def hashes(command: tuple[str, ...], sources: tuple[str, ...] = ()) -> dict[str, str]:
+    """Return the SHA-256 of each file a driver runs, by absolute path: each
+    file named in command; each file matching one of sources, patterns
+    relative to the repository root; the interpreter a script names in its
+    #! line, found on the drivers' PATH; and the shared libraries each binary
+    among these loads at startup, such as libc. A result can then be traced to
+    exactly the code that produced it. Libraries a program opens later, such
+    as a Python extension module, aren't included. Raise ValueError if a
+    pattern matches no file, since a mistyped pattern would otherwise leave
+    files out silently."""
+    files = [Path(a) for a in absolute(command) if os.path.isfile(a)]
+    for pattern in sources:
+        matched = sorted(p for p in REPO.glob(pattern) if p.is_file())
+        if not matched:
+            raise ValueError(f"the source pattern {pattern} matches no file")
+        files += matched
+    files += [i for f in files if (i := _interpreter(f))]
+    files += [lib for f in files for lib in _shared_libraries(f)]
+    return {str(f): hashlib.sha256(f.read_bytes()).hexdigest() for f in files}
+
+
+def _interpreter(script: Path) -> Path | None:
+    """Return the file that runs script, from its #! line, or None if it has
+    none. A line that runs env names a program to find on the drivers' PATH."""
+    with script.open("rb") as f:
+        first = f.readline()
+    if not first.startswith(b"#!"):
+        return None
+    words = first[2:].decode().split()
+    if Path(words[0]).name == "env" and len(words) > 1:
+        found = shutil.which(words[1], path=environment()["PATH"])
+        return Path(found).resolve() if found else None
+    return Path(words[0]).resolve()
+
+
+def _shared_libraries(binary: Path) -> list[Path]:
+    """Return the shared libraries the dynamic loader loads for binary, as ldd
+    lists them, or none if binary isn't a dynamically linked executable."""
+    with binary.open("rb") as f:
+        if f.read(4) != b"\x7fELF":
+            return []
+    r = subprocess.run(["ldd", str(binary)], capture_output=True, text=True)
+    if r.returncode != 0:
+        return []  # a static binary, such as Go's
+    libs = []
+    for line in r.stdout.splitlines():
+        # Lines look like "libc.so.6 => /usr/lib/.../libc.so.6 (0x...)" or, for
+        # the loader itself, "/lib64/ld-linux-x86-64.so.2 (0x...)". The vDSO
+        # has no file.
+        path = line.split("=>")[-1].split("(")[0].strip()
+        if path.startswith("/"):
+            libs.append(Path(path))
+    return libs
 
 
 def absolute(command: tuple[str, ...]) -> list[str]:
