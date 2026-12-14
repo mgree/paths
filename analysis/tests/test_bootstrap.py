@@ -35,9 +35,9 @@ def session(
     """Return the records of a session of the C driver on one cell and target,
     with times giving each strategy's runs, one bucket's lower edge each, in
     nanoseconds. Lower edges that are powers of two times one number make
-    geometric means in exactly the same proportions. khz is the frequency the
-    firmware guaranteed, machine replaces fields of MACHINE, and driver_sha
-    is the driver's hash."""
+    geometric means in exactly the same proportions. khz is the speed the CPU
+    was limited to, machine replaces fields of MACHINE, and driver_sha is the
+    driver's hash."""
     cell = {**CELL, "fails": {"c": {s: "fails" for s in fails}}}
     header = {
         "kind": "header",
@@ -59,8 +59,8 @@ def session(
                     "strategy": strategy,
                     "run": n,
                     "failure": None,
-                    "before": {"base_khz": khz},
-                    "after": {"base_khz": khz},
+                    "before": {"max_khz": khz},
+                    "after": {"max_khz": khz},
                     "outcomes": [{"ok": True, "label": None, "count": 10, "hist": [[lower, 10]]}],
                 }
             )
@@ -132,7 +132,7 @@ def test_sessions_with_different_machines_or_drivers_are_told_apart():
     assert bootstrap.differences([base, session(times)], ["a", "b"]) == []
     faster = session(times, khz=3_200_000)
     (line,) = bootstrap.differences([base, faster], ["a", "b"])
-    assert line.startswith("guaranteed_khz differs") and "3200000 in b" in line
+    assert line.startswith("max_khz differs") and "3200000 in b" in line
     newer = session(times, machine={"platform": "Linux-7.3.7"})
     (line,) = bootstrap.differences([base, newer], ["a", "b"])
     assert line.startswith("platform differs")

@@ -31,6 +31,9 @@ end. Each session builds its trees from its own seed, chosen at random unless
 --seed gives one, so that sessions together cover more than one tree. The
 headers record the seed.
 
+harness.bench stops as soon as the CPU isn't at the speed bench mode fixes it
+at, which ends the session: it could no longer qualify.
+
 The tree must be clean, because harness.bench marks a session from a dirty
 tree, and its results can't be traced to a commit. The files go in
 results/raw; copy the ones worth keeping to results/sessions."""

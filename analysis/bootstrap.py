@@ -34,7 +34,7 @@ With no sessions named, it uses every session in results/sessions.
 
 Every session must qualify (harness.qualify), and all of them must have run
 the same drivers, file for file, on the same machine set up the same way:
-the same guaranteed CPU frequency, kernel and boot options, CPU, pinning and
+the same CPU speed limit, kernel and boot options, CPU, pinning and
 caches, CPU driver and governor, and ASLR. A session that differs in any of
 these measures different code or a different machine, and the module
 refuses to mix it in rather than count the difference as spread between
@@ -52,7 +52,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from analysis.figures import BASELINES, SESSIONS, geomean
-from harness.qualify import base_khz, cell_name, problems, run_hist
+from harness.qualify import cell_name, problems, run_hist
 
 # Each ratio's key: its driver, target, cell and strategy.
 Key = tuple[str, str, str, str]
@@ -92,14 +92,14 @@ def t_975(df: int) -> float:
 def setup(records: list[dict]) -> dict:
     """Return what a qualifying session ran and how its machine was set up:
     the hash of each file each driver ran, the fields of MACHINE_FIELDS, the
-    CPU and caches it was pinned to, and the frequency the firmware
-    guaranteed that CPU, which qualifying makes one per session."""
+    CPU and caches it was pinned to, and the speed that CPU was limited to,
+    which is the same for every run of a qualifying session."""
     header = records[0]
     out: dict = {f"{d['name']} driver": d["sha256"] for d in header["drivers"]}
     out |= {k: header["machine"].get(k) for k in MACHINE_FIELDS}
     out["pinned_to"] = header["pinned_to"]
-    out["guaranteed_khz"] = next(
-        (base_khz(r) for r in records if r["kind"] == "run" and not r["failure"]), None
+    out["max_khz"] = next(
+        (r["before"]["max_khz"] for r in records if r["kind"] == "run" and not r["failure"]), None
     )
     return out
 

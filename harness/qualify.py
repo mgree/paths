@@ -14,11 +14,10 @@ A session qualifies when all of these hold:
   - Every run each strategy was meant to make is in the file and didn't
     fail.
   - Every timed call reached the file.
-  - Every run recorded the frequency the firmware guaranteed the pinned CPU,
-    and the whole session ran at one such frequency. Comparing strategies
-    only makes sense at one speed, and a session split between two speeds
-    would make the change of speed look like a difference between
-    strategies.
+  - The pinned CPU was at system.BENCH_KHZ, the one speed every session must
+    run at, before and after every run. A session split between two speeds
+    would make the change of speed look like a difference between strategies,
+    and sessions at different speeds can't be compared.
   - The hardware didn't throttle the pinned CPU's core or package during any
     run, and every run recorded the throttle counters.
 
@@ -55,6 +54,7 @@ from pathlib import Path
 
 from common.color import RED, fade, paint, use_color
 from common.text import plural
+from harness import system
 
 THROTTLE_MS = ("core_throttle_ms", "package_throttle_ms")
 
@@ -78,14 +78,6 @@ def quantile(hist: list[list[int]], q: float) -> float:
             return lower + bucket_width(lower) * (rank - seen + 0.5) / count
         seen += count
     raise ValueError("the histogram is empty")
-
-
-def base_khz(run: dict) -> int | None:
-    """Return the guaranteed frequency a run ran at, in kHz, or None if the
-    machine doesn't report it, or it changed between the readings before and
-    after the run."""
-    khz = run["before"]["base_khz"]
-    return khz if khz is not None and khz == run["after"]["base_khz"] else None
 
 
 def throttled_ms(run: dict) -> int | None:
@@ -154,7 +146,7 @@ def problems(records: list[dict]) -> list[str]:
                         else f"{target} {cell} {strategy}: runs {numbers} are missing"
                     )
 
-    frequencies = set()
+    wrong_speeds: dict[str, int] = defaultdict(int)
     for r in runs:
         where = f"{r['target']} {cell_name(r['cell'])} run {r['run']} {driver_strategy(r)}"
         if r["failure"]:
@@ -166,19 +158,17 @@ def problems(records: list[dict]) -> list[str]:
                 f"{where}: {sum(o['count'] for o in errors)} calls failed "
                 f"({', '.join(o['label'] for o in errors)})"
             )
-        khz = base_khz(r)
-        if khz is None:
-            found.append(f"{where}: the guaranteed frequency isn't recorded")
-        else:
-            frequencies.add(khz)
+        why = system.wrong_speed(r["before"]) or system.wrong_speed(r["after"])
+        if why:
+            wrong_speeds[why] += 1
         ms = throttled_ms(r)
         if ms is None:
             found.append(f"{where}: the throttle counters aren't recorded")
         elif ms:
             found.append(f"{where}: throttled for {ms} ms")
-    if len(frequencies) > 1:
-        mhz = ", ".join(f"{k // 1000}" for k in sorted(frequencies))
-        found.append(f"the session ran at more than one guaranteed frequency: {mhz} MHz")
+    # A session at the wrong speed is usually wrong in every run, so give each
+    # reason once.
+    found += [f"in {plural(n, 'run')}, {why}" for why, n in wrong_speeds.items()]
     return found
 
 
@@ -291,10 +281,7 @@ def _print_rows(rows: dict[str, list[dict]], ok: bool, each_run: bool, colored: 
         if each_run:
             for r, e in zip(group, each, strict=True):
                 values = " ".join(f"{value:6.0f} {'':6}" for value, _ in e).rstrip()
-                print(
-                    f"  run {r['run']:<18} {values}"
-                    + (f"  after {r['discarded']} discarded" if r["discarded"] else "")
-                )
+                print(f"  run {r['run']:<18} {values}")
 
 
 def describe(header: dict, runs: list[dict], each_run: bool, colored: bool) -> None:
@@ -353,24 +340,21 @@ def main(argv: list[str] | None = None) -> None:
             print(f"  {paint(why, colored, RED, bold=True)}")
         sys.exit(1)
 
-    # The session qualified, so every run succeeded at the same recorded
-    # frequency.
+    # The session qualified, so every run succeeded at
+    # system.BENCH_KHZ.
     header = records[0]
     runs = [r for r in records if r["kind"] == "run"]
-    mhz = (base_khz(runs[0]) or 0) // 1000
     cells = len({cell_name(r["cell"]) for r in runs})
     targets = len({r["target"] for r in runs})
     strategies = len({driver_strategy(r) for r in runs})
     drivers = len({r["driver"] for r in runs})
-    discarded = sum(r["discarded"] for r in runs)
     print(args.results.name)
     print(
-        f"This session qualifies: {mhz} MHz, {plural(header['options']['runs'], 'run')} of "
+        f"This session qualifies: {system.BENCH_KHZ // 1000} MHz, {plural(header['options']['runs'], 'run')} of "
         f"{plural(strategies, 'strategy', 'strategies')} from {plural(drivers, 'driver')} "
         f"on {plural(cells, 'cell')} "
         f"and {plural(targets, 'target')}, "
         f"started {header['started']}"
-        + (f", {plural(discarded, 'try', 'tries')} discarded" if discarded else "")
     )
     print()
     describe(header, runs, args.runs, use_color())

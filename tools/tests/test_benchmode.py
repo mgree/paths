@@ -1,7 +1,7 @@
 """Tests for tools/benchmode, run with --dry-run against a fake kernel command
 line and /sys tree, so they need no root and change nothing. They check how
-benchmode chooses the CPUs to set aside; only a real run shows that on, run and
-off work."""
+benchmode chooses the CPUs to set aside and limits their speed; only a real run
+shows that on, run and off work."""
 
 import os
 import pwd
@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from harness import system
 
 BENCHMODE = Path(__file__).resolve().parents[1] / "benchmode"
 
@@ -154,3 +155,22 @@ def test_run_gives_cmd_the_users_home_and_the_path_passed(tmp_path):
     assert r.returncode == 0, r.stderr
     assert f"env HOME={pwd.getpwuid(os.getuid()).pw_dir} " in r.stdout
     assert r.stdout.rstrip().endswith("PATH=/a:/b make")
+
+
+def test_on_fixes_the_set_aside_cpus_at_the_speed_bench_requires(tmp_path):
+    r = benchmode(tmp_path, f"{BOOT} rcu_nocbs=5,11", "on")
+    limits = re.findall(r"cpu(\d+)/cpufreq/scaling_max_freq <- (\d+)", r.stdout)
+    assert limits == [("5", str(system.BENCH_KHZ)), ("11", str(system.BENCH_KHZ))]
+
+
+def test_off_frees_the_cpus_on_limited_and_no_others(tmp_path):
+    cpus = fake_sys(tmp_path) / "devices" / "system" / "cpu"
+    for cpu, limit in ((4, 4_000_000), (5, system.BENCH_KHZ)):
+        freq = cpus / f"cpu{cpu}" / "cpufreq"
+        freq.mkdir()
+        (freq / "scaling_max_freq").write_text(f"{limit}\n")
+        (freq / "cpuinfo_max_freq").write_text("4900000\n")
+    r = benchmode(tmp_path, f"{BOOT} rcu_nocbs=5,11", "off")
+    assert r.returncode == 0, r.stderr
+    freed = re.findall(r"cpu(\d+)/cpufreq/scaling_max_freq <- (\d+)", r.stdout)
+    assert freed == [("5", "4900000")]

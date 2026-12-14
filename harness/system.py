@@ -21,6 +21,14 @@ from pathlib import Path
 
 CGROUP_NAME = "paths-bench"
 
+# The speed every session's CPU must run at. tools/benchmode, which has the same
+# value, fixes the CPUs at it. With turbo off, a CPU would otherwise run at the
+# base frequency its firmware guarantees, and the firmware on the laptop this
+# study runs on moves that between 3.2 and 2.6 GHz as the machine cools and
+# heats up. Strategies' ratios to each other may depend on the speed, so
+# sessions are only comparable at one. Another machine needs another value.
+BENCH_KHZ = 2_600_000
+
 # The fields of pyperf's metadata that describe the machine a benchmark ran on.
 # cpu_affinity appears only when this process may not use every CPU.
 PYPERF_FIELDS = (
@@ -68,6 +76,29 @@ def bench_cpu() -> int:
     be on."""
     path = Path("/sys/fs/cgroup") / CGROUP_NAME / "cpuset.cpus.effective"
     return min(cpu_list(path.read_text()))
+
+
+def platform_profile() -> str | None:
+    """Return the firmware's power profile, such as "balanced", or None if
+    this machine doesn't have one."""
+    try:
+        return Path("/sys/firmware/acpi/platform_profile").read_text().strip()
+    except OSError:
+        return None
+
+
+def wrong_speed(conditions: dict) -> str | None:
+    """Return why a CPU in conditions, as harness.bench reads them, doesn't
+    run at BENCH_KHZ, or None if it does. It does if its limit is BENCH_KHZ
+    and the firmware guarantees at least that."""
+    limit, base = conditions["max_khz"], conditions["base_khz"]
+    if limit is None or base is None:
+        return "this machine doesn't report the CPU's limit and base frequency"
+    if limit != BENCH_KHZ:
+        return f"the CPU's limit is {limit / 1e6:g} GHz, not {BENCH_KHZ / 1e6:g} GHz"
+    if base < BENCH_KHZ:
+        return f"the firmware guarantees only {base / 1e6:g} GHz, not {BENCH_KHZ / 1e6:g} GHz"
+    return None
 
 
 def _pyperf_commit() -> dict:

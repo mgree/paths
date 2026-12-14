@@ -16,9 +16,12 @@
 # rcu_nocbs=, so the choice is written down in one place, at boot. on then:
 #   1. runs pyperf's system tune with those CPUs, which sets the performance
 #      governor, turns turbo off and moves interrupts to the other CPUs;
-#   2. makes the cgroup paths-bench an isolated cpuset partition of those
+#   2. fixes those CPUs at 2.6 GHz. With turbo off a CPU runs at its base
+#      frequency, and this laptop's firmware moves that between 3.2 and 2.6 GHz
+#      as it cools and heats up; 2.6 GHz is a speed it can always run at;
+#   3. makes the cgroup paths-bench an isolated cpuset partition of those
 #      CPUs, so the scheduler puts nothing else on them;
-#   3. confines the RCU callback threads (rcuo*) to the other CPUs.
+#   4. confines the RCU callback threads (rcuo*) to the other CPUs.
 #
 # Only processes inside paths-bench can run on its CPUs. run moves itself into
 # the cgroup as root, then becomes the user who ran sudo and runs CMD, so
@@ -48,6 +51,9 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PYTHON=${PYTHON:-$REPO/.venv/bin/python}
 SELF=$REPO/tools/benchmode
 DRY_RUN=0
+# The speed to fix the set-aside CPUs at, in kHz. harness/system.py has the same
+# value, and harness.bench stops if the CPU isn't at it.
+BENCH_KHZ=2600000
 
 die() {
     echo "$NAME: $*" >&2
@@ -220,9 +226,44 @@ rcuo_threads() {
     done | sort -n
 }
 
+# Fix the set-aside CPUs at BENCH_KHZ. tune raises their minimum as far as it
+# goes, so this sets the minimum as well as the maximum. The kernel can apply a
+# new limit shortly after the write returns, so wait up to a second for it.
+fix_speed() {
+    local -a cpus=()
+    expand_into cpus "$BENCH"
+    local cpu dir tries
+    for cpu in "${cpus[@]}"; do
+        dir=$SYS/devices/system/cpu/cpu$cpu/cpufreq
+        put "$dir/scaling_min_freq" "$BENCH_KHZ"
+        put "$dir/scaling_max_freq" "$BENCH_KHZ"
+        if ((!DRY_RUN)); then
+            for ((tries = 0; tries < 10; tries++)); do
+                [[ $(<"$dir/scaling_max_freq") != "$BENCH_KHZ" ]] || break
+                sleep 0.1
+            done
+            [[ $(<"$dir/scaling_max_freq") == "$BENCH_KHZ" ]] || die "the kernel did not limit CPU $cpu to $BENCH_KHZ kHz"
+        fi
+    done
+}
+
+# Let every CPU that fix_speed limited run at its full speed again. pyperf's
+# reset puts the minimum back, but not the maximum. Return 1 if any CPU is
+# still limited.
+free_speed() {
+    local dir status=0
+    for dir in "$SYS"/devices/system/cpu/cpu[0-9]*/cpufreq; do
+        if [[ -f $dir/scaling_max_freq && $(<"$dir/scaling_max_freq") == "$BENCH_KHZ" ]]; then
+            put "$dir/scaling_max_freq" "$(<"$dir/cpuinfo_max_freq")" || status=1
+        fi
+    done
+    return "$status"
+}
+
 cmd_on() {
     choose_cpus
     act "$PYTHON" -m pyperf system tune --affinity="$BENCH"
+    fix_speed
     if ! grep -qw cpuset "$CGROUP_ROOT/cgroup.subtree_control"; then
         put "$CGROUP_ROOT/cgroup.subtree_control" +cpuset
     fi
@@ -244,12 +285,22 @@ cmd_on() {
     echo "$NAME: CPUs $BENCH are set aside; CPUs $OTHERS run everything else"
 }
 
+# Undo everything on did. If a step fails, still do the others, then exit with
+# status 1.
 cmd_off() {
-    local online
+    local online failed=0 no_turbo=$SYS/devices/system/cpu/intel_pstate/no_turbo
     online=$(<"$SYS/devices/system/cpu/online")
-    act "$PYTHON" -m pyperf system reset
+    act "$PYTHON" -m pyperf system reset || failed=1
+    # While turbo is off, cpuinfo_max_freq gives the base frequency. Writing that
+    # would leave the CPUs limited to it, and a later off would not recognize
+    # the limit as ours. So if the reset left turbo off, leave the limit too.
+    if ((failed)) && [[ -f $no_turbo && $(<"$no_turbo") == 1 ]]; then
+        warn "turbo is still off, so the CPUs limited to $BENCH_KHZ kHz stay limited"
+    else
+        free_speed || failed=1
+    fi
     if [[ -d $CGROUP ]] || ((DRY_RUN)); then
-        put "$CGROUP/cgroup.kill" 1
+        put "$CGROUP/cgroup.kill" 1 || failed=1
         if ((!DRY_RUN)); then
             local tries
             for ((tries = 0; tries < 50; tries++)); do
@@ -257,12 +308,13 @@ cmd_off() {
                 sleep 0.1
             done
         fi
-        act rmdir "$CGROUP"
+        act rmdir "$CGROUP" || failed=1
     fi
     local pid name
     while read -r pid name; do
-        act --quiet --note "$name" taskset -pc "$online" "$pid"
+        act --quiet --note "$name" taskset -pc "$online" "$pid" || failed=1
     done < <(rcuo_threads)
+    ((!failed)) || die "could not undo everything on did; fix the errors above and run off again"
     echo "$NAME: all CPUs run everything again"
 }
 

@@ -18,6 +18,10 @@ the system-call counts after it, giving all three files one timestamp.
 Outside bench mode it refuses to run, unless it is given --unpinned, which
 marks the results as unpinned.
 
+In bench mode it checks before and after every run that the CPU is at
+system.BENCH_KHZ, and stops if it isn't, since the session could no longer
+qualify. The file then has no end record.
+
 Each run is a fresh driver process in the protocol's time mode. The driver
 goes through the tree's list of requests in passes, shuffled afresh each pass
 from the run's seed: passes that aren't measured until WARMUP has passed,
@@ -57,9 +61,6 @@ from typing import TextIO
 from harness import results, system, trees
 from protocol import client
 from runner import records
-
-# How many times to try a run whose guaranteed frequency keeps changing.
-TRIES = 3
 
 # How many measured calls a run makes, at least: enough that a run's P50 and
 # P99 are stable to within a histogram bucket. Earlier sessions' runs of
@@ -153,17 +154,18 @@ def pin_to_one_cpu() -> dict:
 
 
 def conditions(cpu: int) -> dict:
-    """Return what can change the pinned CPU's speed between runs.
+    """Return what can change the pinned CPU's speed between runs, and the
+    firmware's power profile, which may explain a change.
 
-    base_khz is the frequency the firmware currently guarantees, and with
-    turbo off, intel_pstate caps the CPU there (max_khz). Under some laptop
-    power profiles the firmware moves the guarantee between levels on its
-    own, which changes every strategy's time by the same ratio (more or
-    less). The throttle counters count, since boot, how often and for how
+    base_khz is the frequency the firmware currently guarantees, which the
+    firmware on some laptops moves between levels on its own. max_khz is the
+    CPU's limit, which bench mode sets to a speed the firmware always
+    guarantees. The throttle counters count, since boot, how often and for how
     long the hardware slowed the CPU's core and its package for heat or
-    power. The harness reads all of this before and after each run, so the
-    analysis can group runs by the state they ran in. Any value this machine
-    doesn't offer is None."""
+    power. The harness reads all of this before and after each run. In bench
+    mode it stops if the CPU is at the wrong speed, and harness.qualify
+    rejects a session that ran at the wrong speed or was throttled. Any value
+    this machine doesn't offer is None."""
 
     def read(path: Path) -> int | None:
         try:
@@ -181,6 +183,7 @@ def conditions(cpu: int) -> dict:
             for part in ("core", "package")
             for what, name in (("count", "count"), ("ms", "total_time_ms"))
         },
+        "platform_profile": system.platform_profile(),
     }
 
 
@@ -215,12 +218,16 @@ def bench(
     calls: int,
     cpu: int,
     out: TextIO,
+    *,
+    any_speed: bool = False,
 ) -> None:
     """Time each driver's strategies on each cell and target, and write a
     record for each run. Each run makes at least calls measured calls. cpu is
     the CPU the runs are pinned to. Run n of every driver's every strategy
     comes before run n + 1 of any, so a slow drift in the machine is spread
-    over all of them."""
+    over all of them. Unless any_speed is true, stop the program, without
+    recording the run, if the CPU isn't at system.BENCH_KHZ before or after
+    it."""
     total = len(built) * runs * sum(len(strategies[d.name]) for d in drivers)
     done = 0
     for t in built:
@@ -232,7 +239,16 @@ def bench(
         for n in range(1, runs + 1):
             for d in drivers:
                 for s in strategies[d.name]:
-                    run, discarded, before, after = _timed_run(d, s, t, n, passes, timeout, cpu)
+                    before = conditions(cpu)
+                    if not any_speed:
+                        _stop_at_wrong_speed(before, done, total)
+                    run = client.time(
+                        d.command, WARMUP, passes, n, s.name, "read", t.root, t.requests,
+                        cwd=t.cwd, timeout=timeout,
+                    )  # fmt: skip
+                    after = conditions(cpu)
+                    if not any_speed:
+                        _stop_at_wrong_speed(after, done, total)
                     results.write_record(
                         out,
                         {
@@ -247,7 +263,6 @@ def bench(
                             "requests": t.n_requests,
                             "warmup_passes": run.warmup_passes,
                             "passes": passes,
-                            "discarded": discarded,
                             "failure": run.failure,
                             "outcomes": [
                                 {
@@ -273,40 +288,16 @@ def bench(
                     )
 
 
-def _timed_run(
-    driver: client.Driver,
-    s: client.StrategyInfo,
-    t: trees.Built,
-    n: int,
-    passes: int,
-    timeout: timedelta,
-    cpu: int,
-) -> tuple[client.Run, int, dict, dict]:
-    """Make run n of strategy s on t. Return the run, how many tries were
-    thrown away, and the CPU's conditions before and after the run that was
-    kept. A run during which the firmware changed the CPU's guaranteed
-    frequency mixes two speeds, so it is thrown away and made again, up to
-    TRIES times."""
-    discarded = 0
-    before: dict = {}
-    after: dict = {}
-    while discarded < TRIES:
-        before = conditions(cpu)
-        run = client.time(
-            driver.command, WARMUP, passes, n, s.name, "read", t.root, t.requests,
-            cwd=t.cwd, timeout=timeout,
-        )  # fmt: skip
-        after = conditions(cpu)
-        if before["base_khz"] == after["base_khz"]:
-            return run, discarded, before, after
-        discarded += 1
-        print(
-            f"{t.target} {t.cell} run {n} {driver.name}/{s.name}: guaranteed frequency changed "
-            f"from {before['base_khz']} to {after['base_khz']} kHz; running it again",
-            file=sys.stderr,
+def _stop_at_wrong_speed(now: dict, done: int, total: int) -> None:
+    """Stop the program if the CPU, in conditions now, isn't at
+    system.BENCH_KHZ. The message says that done of the session's total runs
+    finished; those are already in the results file."""
+    why = system.wrong_speed(now)
+    if why:
+        sys.exit(
+            f"Stopped after {done} of {total} runs: {why} "
+            f"(power profile: {now['platform_profile']})."
         )
-    failure = f"the guaranteed frequency changed during all {TRIES} tries"
-    return client.Run(failure=failure), discarded, before, after
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -457,7 +448,10 @@ def main(argv: list[str] | None = None) -> None:
                 "sweeps": {name: [asdict(c) for c in cs] for name, cs in sweeps.items()},
             },
         )
-        bench(drivers, strategies, built, args.runs, args.calls, pinned_to["cpu"], out)
+        bench(
+            drivers, strategies, built, args.runs, args.calls, pinned_to["cpu"], out,
+            any_speed=args.unpinned,
+        )  # fmt: skip
         results.write_record(out, {"kind": "end", "finished": system.utc_now()})
     print(out_path)
 
