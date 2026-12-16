@@ -177,14 +177,23 @@ def values(picked: list[dict]) -> alt.Data:
 def _with_slowdowns(picked: list[dict]) -> list[dict]:
     """Return picked with each row's slowdown: its geometric mean over
     string-concat's, on the same target in the same cell, with a label such as
-    "×2.4" for it; and its slowdown at P99, its P99 over string-concat's."""
+    "×2.4" for it; how many nanoseconds longer its geometric mean is than
+    string-concat's; and its slowdown at P99, its P99 over string-concat's."""
     base = {(r["target"], r["cell"]): r for r in picked if r["family"] == "string-concat"}
     out = []
     for r in picked:
         b = base[r["target"], r["cell"]]
         slowdown = r["geomean"] / b["geomean"]
         label = "×1" if r["family"] == "string-concat" else f"×{slowdown:.1f}"
-        out.append({**r, "slowdown": slowdown, "p99_slowdown": r["p99"] / b["p99"], "label": label})
+        out.append(
+            {
+                **r,
+                "slowdown": slowdown,
+                "added_ns": r["geomean"] - b["geomean"],
+                "p99_slowdown": r["p99"] / b["p99"],
+                "label": label,
+            }
+        )
     return out
 
 
@@ -627,11 +636,20 @@ def slowdowns(data: list[dict]) -> alt.LayerChart | alt.FacetChart:
 DOTS = 200
 DOTS_WIDTH = 560
 DOTS_HEIGHT = 230
-# The width of the column of slowdowns to the right of each panel.
+# The width of the column of slowdowns to the right of each panel, and of
+# the column of added times to the right of that.
 DOTS_LABEL_WIDTH = 40
+DOTS_ADDED_WIDTH = 60
 
 
-def quantile_dots(sweep: Sweep) -> alt.VConcatChart:
+def _added(r: dict) -> str:
+    """Return how much longer r's geometric mean is than string-concat's, in
+    microseconds, signed with a typographic minus when it is shorter."""
+    us = r["added_ns"] / 1000
+    return f"{'+' if us >= 0 else '−'}{abs(us):.1f} µs"
+
+
+def quantile_dots(sweep: Sweep, added: bool = False) -> alt.VConcatChart:
     """Return a quantile dot plot for each family in each of a sweep's cells:
     DOTS dots at evenly spaced quantiles of its calls, so that they crowd
     where calls are common and thin out in the tail, as one dot per call
@@ -639,9 +657,13 @@ def quantile_dots(sweep: Sweep) -> alt.VConcatChart:
     row: the first target's dots, as circles, fill its top half, and the
     second's, as squares, its bottom half, so the two compare directly. Each
     half marks its geometric mean with a black tick and gives its slowdown
-    against string-concat to the right of the panel. Every panel shares one
-    log scale for time, so levels compare directly."""
-    picked = _with_slowdowns(sweep.rows)
+    against string-concat to the right of the panel, and with added, also how
+    many microseconds longer its geometric mean is than string-concat's.
+    Every panel shares one log scale for time, so levels compare directly."""
+    picked = [
+        {**r, "added": _added(r) if added and r["family"] != "string-concat" else ""}
+        for r in _with_slowdowns(sweep.rows)
+    ]
     # Where each target's half of a row is centered, as a share of the row.
     center = dict(zip(TARGETS, (-0.22, 0.22), strict=True))
     # A fixed vertical jitter for each dot, the same in every row and every
@@ -669,7 +691,10 @@ def quantile_dots(sweep: Sweep) -> alt.VConcatChart:
             "kind": "mean",
             "level": sweep.level(r),
             "offset": center[r["target"]],
-            **{k: r[k] for k in ("target", "family", "strategy", "geomean", "slowdown", "label")},
+            **{
+                k: r[k]
+                for k in ("target", "family", "strategy", "geomean", "slowdown", "label", "added")
+            },
         }
         for r in picked
     ]
@@ -706,9 +731,12 @@ def quantile_dots(sweep: Sweep) -> alt.VConcatChart:
             alt.Tooltip("slowdown:Q", format=".2f"),
         ],
     )
-    labels = halves.mark_text(align="right", baseline="middle", fontSize=10, color=INK).encode(
-        x=alt.value(DOTS_WIDTH + DOTS_LABEL_WIDTH), text="label:N"
-    )
+    # Each column is right-aligned at its own edge, so its figures line up.
+    text = halves.mark_text(align="right", baseline="middle", fontSize=10, color=INK)
+    labels = [text.encode(x=alt.value(DOTS_WIDTH + DOTS_LABEL_WIDTH), text="label:N")]
+    if added:
+        right = DOTS_WIDTH + DOTS_LABEL_WIDTH + DOTS_ADDED_WIDTH
+        labels.append(text.encode(x=alt.value(right), text="added:N"))
     key = key_row(
         [
             (_point_glyph(40, shape=TARGET_SHAPES[0]), f"{TARGETS[0]}, top half of each row"),
@@ -717,7 +745,7 @@ def quantile_dots(sweep: Sweep) -> alt.VConcatChart:
         ]
     )
     panels = (
-        alt.layer(points, ticks, labels, data=alt.Data(values=dots + means))
+        alt.layer(points, ticks, *labels, data=alt.Data(values=dots + means))
         .properties(width=DOTS_WIDTH, height=DOTS_HEIGHT)
         .facet(
             row=alt.Row(
@@ -734,7 +762,12 @@ def quantile_dots(sweep: Sweep) -> alt.VConcatChart:
         title=alt.Title(
             f"Time per call at each {sweep.name} ({sweep.fixed})",
             subtitle="every dot is 0.5% of one filesystem's calls; at right: each half row's "
-            "slowdown against string-concat; openat2 and openat2-walk coincide",
+            + (
+                "slowdown against string-concat and the time it adds to string-concat's"
+                if added
+                else "slowdown against string-concat"
+            )
+            + "; openat2 and openat2-walk coincide",
             offset=12,
         )
     )
@@ -745,7 +778,11 @@ def depth_dots(data: list[dict]) -> alt.VConcatChart:
 
 
 def working_set_dots(data: list[dict]) -> alt.VConcatChart:
-    return quantile_dots(working_set_sweep(data))
+    """Return the working-set sweep's quantile dots, with the time each
+    family adds to string-concat beside its slowdown: string-concat itself
+    slows as the working set grows, so slowdowns shrink while the time a
+    family adds stays about the same."""
+    return quantile_dots(working_set_sweep(data), added=True)
 
 
 # --- scaling -------------------------------------------------------------------
