@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import statistics
 import sys
 from collections import defaultdict
@@ -78,6 +79,22 @@ def quantile(hist: list[list[int]], q: float) -> float:
             return lower + bucket_width(lower) * (rank - seen + 0.5) / count
         seen += count
     raise ValueError("the histogram is empty")
+
+
+def geomean(hist: list[list[int]]) -> float:
+    """Return the geometric mean of the calls in hist, in nanoseconds. The
+    histogram doesn't record each call's time, so, as the quantiles do, the
+    calls in each bucket are taken to be spread evenly across it, from a to b.
+    The mean of ln t over that spread is (b ln b - a ln a) / (b - a) - 1."""
+    total = sum(count for _, count in hist)
+    logs = 0.0
+    for lower, count in hist:
+        a, b = lower, lower + bucket_width(lower)
+        # A bucket below 1 ns would start at 0, where ln is undefined; none
+        # holds a real call, but the formula must not fail on one.
+        mean_log = math.log(b) - 1 if a == 0 else (b * math.log(b) - a * math.log(a)) / (b - a) - 1
+        logs += count * mean_log
+    return math.exp(logs / total)
 
 
 def throttled_ms(run: dict) -> int | None:

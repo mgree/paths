@@ -51,8 +51,16 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-from analysis.figures import BASELINES, SESSIONS, geomean
-from harness.qualify import cell_name, problems, run_hist
+from harness.qualify import cell_name, geomean, problems, run_hist
+from protocol.client import REPO
+
+# Each driver's baseline: the plain join a program in that language writes
+# when it doesn't think about escapes. The figures divide each of the
+# driver's strategies by it, so that what the language itself costs (its
+# runtime, how it makes system calls) cancels out.
+BASELINES = {"c": "string-concat", "rust": "join", "go": "join", "python": "join"}
+# Where finished sessions are kept.
+SESSIONS = REPO / "results" / "sessions"
 
 # Each ratio's key: its driver, target, cell and strategy.
 Key = tuple[str, str, str, str]

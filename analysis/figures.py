@@ -23,8 +23,11 @@ benchmark session: the newest such file in results/raw or results/sessions,
 or one named with --syscalls. Without one, the module leaves the figure out
 and says so. The figures ratios-depth and ratios-working-set draw every
 driver with an entry in BASELINES: each strategy's time per call as a
-multiple of its own language's plain join, one panel per language. The
-other figures draw one driver, named with --driver.
+multiple of its own language's plain join, one panel per language. They
+draw from every session in results/sessions that analysis.bootstrap would
+combine with the one named, and give each ratio's 95% confidence interval
+in its tooltip. The other figures draw one session and one driver, named
+with --driver.
 
 With no session named, the module draws the newest one in results/sessions.
 
@@ -51,12 +54,13 @@ from typing import Any
 import altair as alt
 import vl_convert as vlc
 
-from harness.qualify import bucket_width, cell_name, figures, merged, problems, quantile
+from analysis import bootstrap
+from analysis.bootstrap import BASELINES, SESSIONS
+from common.text import plural
+from harness.qualify import bucket_width, cell_name, figures, geomean, merged, problems, quantile
 from protocol.client import REPO
 
 OUT = REPO / "build" / "figures"
-# Where harness.syscalls writes its counts, and where finished sessions are kept.
-SESSIONS = REPO / "results" / "sessions"
 # Where to look for counts. Sessions come first, so that where both hold a
 # file of the same name, the figures name the copy kept with the sessions.
 COUNTS_DIRS = [SESSIONS, REPO / "results" / "raw"]
@@ -158,22 +162,6 @@ def rows(records: list[dict], driver: str) -> list[dict]:
             }
         )
     return out
-
-
-def geomean(hist: list[list[int]]) -> float:
-    """Return the geometric mean of the calls in hist, in nanoseconds. The
-    histogram doesn't record each call's time, so, as the quantiles do, the
-    calls in each bucket are taken to be spread evenly across it, from a to b.
-    The mean of ln t over that spread is (b ln b - a ln a) / (b - a) - 1."""
-    total = sum(count for _, count in hist)
-    logs = 0.0
-    for lower, count in hist:
-        a, b = lower, lower + bucket_width(lower)
-        # A bucket below 1 ns would start at 0, where ln is undefined; none
-        # holds a real call, but the formula must not fail on one.
-        mean_log = math.log(b) - 1 if a == 0 else (b * math.log(b) - a * math.log(a)) / (b - a) - 1
-        logs += count * mean_log
-    return math.exp(logs / total)
 
 
 def _geometric_mean(values: list[float]) -> float:
@@ -1529,11 +1517,6 @@ def find_correctness(header: dict) -> str:
 
 # --- each language against its own join --------------------------------------
 
-# Each driver's baseline: the plain join a program in that language writes
-# when it doesn't think about escapes. The figures divide each of the
-# driver's strategies by it, so that what the language itself costs (its
-# runtime, how it makes system calls) cancels out.
-BASELINES = {"c": "string-concat", "rust": "join", "go": "join", "python": "join"}
 RATIOS_PANEL_WIDTH = 170
 RATIOS_HEIGHT = 300
 # The room to the right of each panel for its lines' labels, in pixels.
@@ -1543,22 +1526,29 @@ RATIOS_LABEL_GAP = 11
 RATIOS_POINT_SIZE = 28
 
 
-def ratio_rows(records: list[dict], sweep_of: Callable[[list[dict]], Sweep]) -> list[dict]:
+def ratio_rows(
+    records: list[dict],
+    sweep_of: Callable[[list[dict]], Sweep],
+    intervals: dict[bootstrap.Key, dict],
+) -> list[dict]:
     """Return a row for each strategy of each driver with a baseline, on each
-    target at each level of the sweep that sweep_of picks: its geometric
-    mean over its baseline's, on the same target in the same cell. A -in-root
+    target at each level of the sweep that sweep_of picks: its ratio to its
+    baseline on the same target in the same cell, and the 95% interval
+    around it, both from intervals, the bootstrap's rows by key. A -in-root
     strategy is left out, as sweep_of leaves it out, and so is openat2-walk,
-    which below PATH_MAX runs the same code as openat2."""
+    which below PATH_MAX runs the same code as openat2. A strategy the
+    bootstrap has no row for, because it fails the cell's fixture or some
+    session lacks it, is left out too."""
     out = []
     for d in records[0]["drivers"]:
         baseline = BASELINES.get(d["name"])
         if baseline is None:
             continue
         sweep = sweep_of(rows(records, d["name"]))
-        base = {(r["target"], r["cell"]): r for r in sweep.rows if r["strategy"] == baseline}
         for r in sweep.rows:
             mechanism = d["mechanisms"][r["strategy"]]
-            if r["strategy"] == baseline or mechanism == "openat2-walk":
+            found = intervals.get((d["name"], r["target"], r["cell"], r["strategy"]))
+            if r["strategy"] == baseline or mechanism == "openat2-walk" or found is None:
                 continue
             out.append(
                 {
@@ -1573,7 +1563,9 @@ def ratio_rows(records: list[dict], sweep_of: Callable[[list[dict]], Sweep]) -> 
                     "name": sweep.name,
                     "fixed": sweep.fixed,
                     "outcome": r["outcome"],
-                    "ratio": r["geomean"] / base[r["target"], r["cell"]]["geomean"],
+                    "ratio": found["ratio"],
+                    "low": found["low"],
+                    "high": found["high"],
                 }
             )
     return out
@@ -1594,15 +1586,21 @@ def _ratio_labels(lines: dict[str, float], domain: list[float]) -> list[dict]:
 
 
 def language_ratios(
-    records: list[dict], sweep_of: Callable[[list[dict]], Sweep]
+    records: list[dict],
+    sweep_of: Callable[[list[dict]], Sweep],
+    intervals: dict[bootstrap.Key, dict],
+    sessions: int,
 ) -> alt.HConcatChart:
     """Return a panel for each language: each of its strategies' time per
-    call, as a multiple of its own baseline's, at each level of a sweep. A
-    line joins the geometric mean of the two targets' ratios at each level,
-    and a point marks each target's own; the targets' ratios differ by a few
+    call, as a multiple of its own baseline's, at each level of a sweep,
+    over sessions sessions, with intervals giving each ratio. A point marks
+    each target's ratio, and a line joins the geometric mean of the two
+    targets' ratios at each level; the targets' ratios differ by a few
     percent at most. Color gives the mechanism, as in the syscalls figure.
-    Every panel shares one log scale, so panels compare directly."""
-    picked = ratio_rows(records, sweep_of)
+    Every panel shares one log scale, so panels compare directly. Each
+    ratio's 95% confidence interval is too short to see on this scale, at a
+    few pixels or less, so it shows only in the point's tooltip."""
+    picked = ratio_rows(records, sweep_of, intervals)
     levels, measure, name, fixed = (picked[0][k] for k in ("levels", "measure", "name", "fixed"))
     lines = [
         {**group[0], "ratio": _geometric_mean([r["ratio"] for r in group])}
@@ -1643,6 +1641,8 @@ def language_ratios(
         "target:N",
         "level:N",
         alt.Tooltip("ratio:Q", format=".2f", title="multiple of the baseline"),
+        alt.Tooltip("low:Q", format=".2f", title="95% confidence interval from"),
+        alt.Tooltip("high:Q", format=".2f", title="to"),
     ]
     panels = []
     for i, driver in enumerate(dict.fromkeys(r["driver"] for r in picked)):
@@ -1691,6 +1691,7 @@ def language_ratios(
                 subtitle=[
                     f"{fixed}; time per call is the geometric mean of the calls;"
                     " the line joins the mean of the two filesystems",
+                    f"each ratio is pooled over {plural(sessions, 'session')}",
                     "-in-root twins and openat2-walk are left out: below PATH_MAX they cost"
                     " what their -beneath twins and openat2 do",
                 ],
@@ -1698,6 +1699,26 @@ def language_ratios(
             )
         )
     )
+
+
+# How many imaginary repeats the ratio figures' intervals draw. Fewer than
+# analysis.bootstrap's default, since the figures are drawn often and a 95%
+# interval's ends move by well under a pixel past a couple of thousand.
+RATIO_DRAWS = 2_000
+
+
+def pooled(session: Path, records: list[dict]) -> list[tuple[Path, list[dict]]]:
+    """Return session, then every other qualifying session in SESSIONS that
+    ran the same drivers on the same machine setup, as analysis.bootstrap
+    requires of sessions it combines, each with its records."""
+    out = [(session, records)]
+    for f in sorted(SESSIONS.glob("bench-*.jsonl")):
+        if f.resolve() == session.resolve():
+            continue
+        other = [json.loads(line) for line in f.read_text().splitlines()]
+        if not problems(other) and not bootstrap.differences([records, other], ["a", "b"]):
+            out.append((f, other))
+    return out
 
 
 def _group(rows: list[dict], keys: tuple[str, ...]) -> dict[tuple, list[dict]]:
@@ -1825,8 +1846,20 @@ def main(argv: list[str] | None = None) -> None:
                         file=sys.stderr,
                     )
             charts["syscalls"] = partial(time_against_calls, records, counts)
-    charts["ratios-depth"] = partial(language_ratios, records, depth_sweep)
-    charts["ratios-working-set"] = partial(language_ratios, records, working_set_sweep)
+    together = pooled(args.session, records)
+    sources["sessions for the ratios"] = (
+        f"{plural(len(together), 'session')} with the same setup: "
+        + ", ".join(f.name for f, _ in together)
+    )
+    interval_rows, _ = bootstrap.intervals(
+        [r for _, r in together], RATIO_DRAWS, math.log1p(0.05), seed=0
+    )
+    found = {(r["driver"], r["target"], r["cell"], r["strategy"]): r for r in interval_rows}
+    for name, sweep_of in (
+        ("ratios-depth", depth_sweep),
+        ("ratios-working-set", working_set_sweep),
+    ):
+        charts[name] = partial(language_ratios, records, sweep_of, found, len(together))
     # The names are right-aligned, so the paths after them line up.
     width = max(len(what) for what in sources) + 1
     for what, where in sources.items():
