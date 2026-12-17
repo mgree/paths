@@ -1,0 +1,13 @@
+hazard = ".. escape"
+about = "Control: a .. that stays inside the root must keep working. A strategy that refuses every .. fails here."
+
+[root]
+files = ["a/b/f"]
+
+[request]
+op = "read"
+path = "a/b/../b/f"
+
+[expect]
+result = "ok"
+file = "a/b/f"
