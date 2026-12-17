@@ -113,7 +113,14 @@ def throttled_ms(run: dict) -> int | None:
 def cell_name(cell: dict) -> str:
     """Return a cell's settings as a short name, such as "depth 16, half-L3"."""
     name = f"depth {cell['depth']}, {cell['working_set']}"
-    return name + (f", {cell['names']}-byte names" if cell["names"] else "")
+    if cell["names"]:
+        name += f", {cell['names']}-byte names"
+    # Sessions from before the sweeps of symlinks and .. don't have these.
+    if cell.get("symlinks"):
+        name += f", {plural(cell['symlinks'], 'symlink')}"
+    if cell.get("dotdots"):
+        name += f", {cell['dotdots']} .."
+    return name
 
 
 def driver_strategy(run: dict) -> str:
@@ -239,7 +246,13 @@ def spread(values: list[float], widths: list[int]) -> str:
 
 
 # How a section's heading names each setting of a cell.
-SETTING_NAMES = {"depth": "depth", "working_set": "working set", "names": "name length"}
+SETTING_NAMES = {
+    "depth": "depth",
+    "working_set": "working set",
+    "names": "name length",
+    "symlinks": "symlinks",
+    "dotdots": "..",
+}
 
 
 def setting(key: str, value: object) -> str:
@@ -322,16 +335,16 @@ def describe(header: dict, runs: list[dict], each_run: bool, colored: bool) -> N
         name: [by_name[cell_name(c)] for c in members] for name, members in header["sweeps"].items()
     }
     for name, members in sweeps.items():
-        varied = [k for k in SETTING_NAMES if len({c[k] for c in members}) > 1]
+        varied = [k for k in SETTING_NAMES if len({c.get(k) for c in members}) > 1]
         fixed = [k for k in SETTING_NAMES if k not in varied]
         # A setting a cell doesn't set, such as names, is left out of the words.
-        where = ", ".join(setting(k, members[0][k]) for k in fixed if members[0][k] is not None)
+        where = ", ".join(setting(k, members[0][k]) for k in fixed if members[0].get(k))
         title = f"{name[:1].upper()}{name[1:]} sweep" + (f" ({where})" if where else "")
         print()
         print(paint(title, colored, bold=True))
         for target in targets:
             for c in members:
-                label = ", ".join(setting(k, c[k]) for k in varied if c[k] is not None)
+                label = ", ".join(setting(k, c[k]) for k in varied if c.get(k) is not None)
                 rows = blocks.get((target, cell_name(c)))
                 if rows:
                     title = f"{target}, {label}, {c['entries']:,} entries"

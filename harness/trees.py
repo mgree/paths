@@ -4,15 +4,18 @@ counts their system calls on them, and harness.session builds them once for
 both.
 
 A cell holds fixed the settings of one measurement: the depth of the
-requests, their working set, and the length of the tree's names. sweeps.toml
-lists the sweeps: each changes one setting of a baseline cell.
+requests, their working set, the length of the tree's names, and how many
+symlinks and ".."s each request has. sweeps.toml lists the sweeps: each
+changes one setting of a baseline cell. path-sweeps.toml lists the sweeps of
+symlinks and "..", which are run in sessions of their own.
 
 build makes one tree for each depth and name length on each target, from
 treegen.forest and a seed, sized for the largest working set any cell of
 that depth needs. Each cell's requests are a random subset of its tree's
 paths, enough to touch the cell's working set: its share of the pinned CPU's
-caches, at BYTES_PER_DENTRY each. The paths have no symlinks and no ".."
-components.
+caches, at BYTES_PER_DENTRY each. Cells whose requests have symlinks or ".."s
+share their tree with the cells whose requests don't: they ask for files in
+the same tree by other paths.
 
 write_manifest describes built trees in a file, so that another process can
 run on them with read_manifest instead of building its own. read_manifest
@@ -23,16 +26,18 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import tomllib
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from enum import StrEnum
 from pathlib import Path
 
 from common.progress import Progress
+from common.text import plural
 from protocol import client
 from treegen import forest
-from treegen.build import DIR_FLAGS, build_fixture, free_name, open_dir, opened, working_dir
+from treegen.build import DIR_FLAGS, build_fixture, free_name, opened, working_dir
 from treegen.spec import Expect, Fixture, Request, Tree, all_fixtures
 
 # Where each target puts its trees. tmpfs keeps everything in memory, and ext4
@@ -83,11 +88,19 @@ class Cell:
     # The correctness fixture whose tree has the cell's shape. A strategy that
     # fails it is left out of the cell, and the results say so.
     fixture: str | None = None
+    # How many of the request's directories it reaches through a symlink.
+    symlinks: int = 0
+    # How many times it steps into a directory and back out with "..".
+    dotdots: int = 0
 
     def __str__(self) -> str:
         parts = [f"depth {self.depth}", str(self.working_set)]
         if self.names is not None:
             parts.append(f"{self.names}-byte names")
+        if self.symlinks:
+            parts.append(plural(self.symlinks, "symlink"))
+        if self.dotdots:
+            parts.append(f"{self.dotdots} ..")
         return ", ".join(parts)
 
     def entries(self, caches: dict[str, dict]) -> int:
@@ -121,6 +134,12 @@ def load_sweeps(path: Path = SWEEPS) -> dict[str, list[Cell]]:
                 raise SystemExit(
                     f"{path}: unknown working set {settings['working_set']!r} (known: {known})"
                 ) from None
+            for what in ("symlinks", "dotdots"):
+                if not 0 <= settings.get(what, 0) <= settings["depth"]:
+                    raise SystemExit(
+                        f"{path}: a path of {settings['depth']} directories can't have "
+                        f"{settings[what]} {what}"
+                    )
             cells.append(Cell(**{**settings, "working_set": working_set}))
     return sweeps
 
@@ -135,17 +154,59 @@ class Built:
     root: str
     cwd: Path
     request: str  # the request the check before timing makes
-    expected: tuple[int, int]  # the device and inode of the file it must open
+    file: str  # the path of the file it must open, with no symlinks or ..
+    expected: tuple[int, int]  # that file's device and inode
     requests: Path  # the file of requests the time mode goes through
     n_requests: int
 
 
-def _stat_beneath(root: Path, path: str) -> os.stat_result:
-    """Return the stat of path under root, walking to it a component at a time,
-    since a path can be longer than PATH_MAX."""
-    head, _, name = path.rpartition("/")
-    with opened(root, DIR_FLAGS) as top, open_dir(top, head) as d:
-        return os.stat(name, dir_fd=d, follow_symlinks=False)
+def _walk(root: Path, request: str) -> tuple[os.stat_result, int, int]:
+    """Follow request from root a component at a time, since it can be longer
+    than PATH_MAX, reading each symlink here instead of letting the kernel
+    follow it. Return the stat of the entry it ends at, and how many symlinks
+    and how many ".."s it went through."""
+    links = dotdots = 0
+    todo = request.split("/")[::-1]  # the next component is the last
+    with opened(root, DIR_FLAGS) as top:
+        dirs = [top]
+        try:
+            while True:
+                name = todo.pop()
+                if name == "..":
+                    if len(dirs) == 1:
+                        raise ValueError(f"{request} climbs out of the tree")
+                    os.close(dirs.pop())
+                    dotdots += 1
+                    continue
+                st = os.stat(name, dir_fd=dirs[-1], follow_symlinks=False)
+                if stat.S_ISLNK(st.st_mode):
+                    todo += os.readlink(name, dir_fd=dirs[-1]).split("/")[::-1]
+                    links += 1
+                elif todo:
+                    dirs.append(os.open(name, DIR_FLAGS, dir_fd=dirs[-1]))
+                else:
+                    return st, links, dotdots
+        finally:
+            for fd in dirs[1:]:
+                os.close(fd)
+
+
+def _check_requests(root: Path, cell: Cell, requests: list[str], files: list[str]) -> None:
+    """Stop the program unless each of cell's requests reaches its file in the
+    tree at root, through as many symlinks and ".."s as the cell says. The
+    drivers don't check this: they report only whether each open succeeded."""
+    for request, file in zip(requests, files, strict=True):
+        want, *plain = _walk(root, file)
+        if plain != [0, 0]:
+            raise SystemExit(f"{cell}: {file} isn't a path without symlinks or ..")
+        st, links, dotdots = _walk(root, request)
+        if (st.st_dev, st.st_ino) != (want.st_dev, want.st_ino):
+            raise SystemExit(f"{cell}: the request {request} doesn't reach {file}")
+        if (links, dotdots) != (cell.symlinks, cell.dotdots):
+            raise SystemExit(
+                f"{cell}: the request {request} goes through {plural(links, 'symlink')} "
+                f"and {dotdots} .."
+            )
 
 
 def build(
@@ -162,21 +223,26 @@ def build(
         mine = [c for c in cells if (c.depth, c.names) == (depth, names)]
         lengths = forest.SURVEY if names is None else names
         shape = forest.shape_for(depth, max(c.entries(caches) for c in mine), lengths)
-        trees[depth, names] = shape, mine
+        # A link beside each directory that some cell reaches through one.
+        levels = sorted({k for c in mine for k in forest.spread(depth, c.symlinks)})
+        trees[depth, names] = replace(shape, links=tuple(levels)), mine
     # Generating a tree and building it on each target each take time in
     # proportion to its entries, so progress is counted in entries.
-    work = sum(shape.entries for shape, _ in trees.values()) * (1 + len(targets))
+    sizes = {key: shape.entries + shape.symlinks for key, (shape, _) in trees.items()}
+    work = sum(sizes.values()) * (1 + len(targets))
     with Progress(work, "building trees") as progress:
         for (depth, names), (shape, mine) in trees.items():
             tree, files = forest.generate(shape, seed)
-            progress.advance(shape.entries)
-            chosen = {}
+            links, neighbors = forest.links_of(tree), forest.neighbors_of(tree)
+            progress.advance(sizes[depth, names])
+            chosen, routes = {}, {}
             for c in mine:
-                paths, touched = forest.working_set(files, c.entries(caches), seed)
+                routes[c] = forest.Route(links, neighbors, c.symlinks, c.dotdots)
+                paths, touched = forest.working_set(files, c.entries(caches), seed, routes[c])
                 chosen[c] = paths
                 described[c] = {
                     "fanout": list(shape.fanout),
-                    "tree_entries": shape.entries,
+                    "tree_entries": sizes[depth, names],
                     "entries_wanted": c.entries(caches),
                     "entries": touched,
                     "requests": len(paths),
@@ -184,7 +250,7 @@ def build(
             fx = Fixture(
                 name=f"bench-depth{depth}" + (f"-names{names}" if names else ""),
                 hazard="none",
-                about="A benchmark tree: no symlinks, no .., no mounts.",
+                about="A benchmark tree.",
                 root_name="root",
                 requires=(),
                 root=tree,
@@ -197,17 +263,20 @@ def build(
                 base = TARGETS[target]
                 base.mkdir(parents=True, exist_ok=True)
                 sb = stack.enter_context(build_fixture(fx, base))
-                progress.advance(shape.entries)
+                progress.advance(sizes[depth, names])
                 cwd = working_dir(fx, sb)
-                for c in mine:
+                for i, c in enumerate(mine):
                     # The request file goes beside the root, so no request can reach it.
-                    requests = sb.path / free_name(fx, f"requests-{c.working_set}")
-                    client.write_requests(requests, chosen[c])
-                    st = _stat_beneath(sb.root, chosen[c][0])
+                    requests = sb.path / free_name(fx, f"requests-{i}")
+                    paths = [routes[c].request(f) for f in chosen[c]]
+                    _check_requests(sb.root, c, paths, chosen[c])
+                    client.write_requests(requests, paths)
+                    first = chosen[c][0]
+                    st, _, _ = _walk(sb.root, first)
                     built.append(
                         Built(
-                            target, c, str(sb.root), cwd, chosen[c][0], (st.st_dev, st.st_ino),
-                            requests, len(chosen[c]),
+                            target, c, str(sb.root), cwd, paths[0], first,
+                            (st.st_dev, st.st_ino), requests, len(paths),
                         )
                     )  # fmt: skip
     return built, described
@@ -245,6 +314,8 @@ def _cell(d: dict) -> Cell:
         working_set=WorkingSet(d["working_set"]),
         names=d["names"],
         fixture=d["fixture"],
+        symlinks=d["symlinks"],
+        dotdots=d["dotdots"],
     )
 
 
@@ -289,16 +360,16 @@ def read_manifest(
         if b["target"] not in targets:
             continue
         t = Built(
-            b["target"], _cell(b["cell"]), b["root"], Path(b["cwd"]), b["request"],
+            b["target"], _cell(b["cell"]), b["root"], Path(b["cwd"]), b["request"], b["file"],
             (b["expected"][0], b["expected"][1]), Path(b["requests"]), b["n_requests"],
         )  # fmt: skip
         try:
-            st = _stat_beneath(Path(t.root), t.request)
+            st, _, _ = _walk(Path(t.root), t.file)
             reached = (st.st_dev, st.st_ino)
         except OSError as e:
             reached = e.strerror
         if reached != t.expected:
-            found.append(f"{t.target} {t.cell}: {t.request} no longer reaches the file it did")
+            found.append(f"{t.target} {t.cell}: {t.file} no longer reaches the file it did")
         built.append(t)
     if found:
         raise SystemExit(

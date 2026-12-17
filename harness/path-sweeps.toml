@@ -1,0 +1,38 @@
+# The sweeps of what else a request's path can hold: symlinks, and "..". They
+# are apart from sweeps.toml so that a session can run just these:
+#
+#     python -m harness.session --sweeps harness/path-sweeps.toml
+#
+# sweeps.toml explains the format and the baseline, which is the same here.
+#
+# symlinks is how many of the request's 16 directories it reaches through a
+# symlink beside them, spread evenly over the path. The links count towards the
+# working set, so a cell with more of them asks for fewer files. Go's os.Root
+# follows at most 8 in one lookup, so a cell with more would time its failure.
+#
+# dotdots is how many times the request steps into a directory and back out with
+# "..", also spread evenly. On the way to d it goes through the directory e
+# beside it, as e/../d, where the tree branches. The tree branches only near its
+# root, so the deeper steps are d/../d. The directories stepped into count
+# towards the working set. Go's fs.FS refuses any path with "..", which is why
+# the cells name a fixture.
+
+[baseline]
+depth = 16
+working_set = "half-L3"
+
+[[sweep]]
+name = "symlinks"
+levels = [
+    { symlinks = 0 },
+    { symlinks = 4 },
+    { symlinks = 8 },
+]
+
+[[sweep]]
+name = "dotdots"
+levels = [
+    { dotdots = 0 },
+    { dotdots = 4, fixture = "dotdot-inside" },
+    { dotdots = 8, fixture = "dotdot-inside" },
+]

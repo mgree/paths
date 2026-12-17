@@ -1744,6 +1744,12 @@ def language_ratios(
 RATIO_DRAWS = 2_000
 
 
+def has_depth_sweep(session: Path) -> bool:
+    """Return whether session timed the depth sweep, which most figures draw."""
+    with session.open() as f:
+        return "depth" in json.loads(f.readline())["sweeps"]
+
+
 def pooled(session: Path, records: list[dict]) -> list[tuple[Path, list[dict]]]:
     """Return session, then every other qualifying session in SESSIONS that
     ran the same drivers on the same machine setup, as analysis.bootstrap
@@ -1828,7 +1834,10 @@ def preview_page(session: str, names: list[str], sources: dict[str, str]) -> str
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="Draw the figures for a qualified benchmark session.")
     p.add_argument(
-        "session", type=Path, nargs="?", help=f"(default: the newest session in {SESSIONS})"
+        "session",
+        type=Path,
+        nargs="?",
+        help=f"(default: the newest session in {SESSIONS} with the depth sweep)",
     )
     p.add_argument(
         "--syscalls",
@@ -1846,9 +1855,9 @@ def main(argv: list[str] | None = None) -> None:
     if args.session is None:
         # Session files are named by the time they started, so the last name
         # is the newest.
-        sessions = sorted(SESSIONS.glob("bench-*.jsonl"))
+        sessions = [f for f in sorted(SESSIONS.glob("bench-*.jsonl")) if has_depth_sweep(f)]
         if not sessions:
-            p.error(f"no sessions in {SESSIONS}; name one")
+            p.error(f"no sessions with the depth sweep in {SESSIONS}; name one")
         args.session = sessions[-1]
 
     records = [json.loads(line) for line in args.session.read_text().splitlines()]

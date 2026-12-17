@@ -1,5 +1,5 @@
-# A short version of sweeps.toml's depth sweep, for checking that the
-# system-call counts run (python -m harness.syscalls --sweeps ...), as CI
+# A short version of sweeps.toml's depth sweep and of path-sweeps.toml, for
+# checking that the system-call counts run (python -m harness.syscalls --sweeps ...), as CI
 # does. The counts per call don't depend on the working set, so every cell
 # uses the smallest, which keeps the trees and the runs under strace small.
 
@@ -16,3 +16,11 @@ levels = [
     { depth = 64 },
     { depth = 24, names = 200, fixture = "over-long-path" },
 ]
+
+[[sweep]]
+name = "symlinks"
+levels = [{ symlinks = 8 }]
+
+[[sweep]]
+name = "dotdots"
+levels = [{ dotdots = 8, fixture = "dotdot-inside" }]

@@ -3,14 +3,19 @@
 A tree is a stack of directory levels that branches as a shape says: every
 directory at level k holds fanout[k] directories of the next level, each with
 freshly drawn names, and every directory at the last level holds one target
-file. A request is the path from the tree's root to one target file. See
-FOREST.md for how these trees serve the benchmark's sweeps.
+file. At the levels the shape names, every directory also has a symlink to it
+beside it. A request leads from the tree's root to one target file, and may
+pass through some of those symlinks, or step into other directories and back
+out with "..". See FOREST.md for how these trees serve the benchmark's
+sweeps.
 """
 
 from __future__ import annotations
 
 import math
 import random
+from collections import defaultdict
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from .names import NameGen
@@ -39,16 +44,20 @@ class Shape:
     at level k holds, where level 0 is the tree's root, so fanout has one entry
     for each level of directories on a request's path. Each path ends with a
     target file below its last directory. names is a surveyed source of name
-    lengths, or one byte length for every name."""
+    lengths, or one byte length for every name. links lists the levels, counted
+    from 0 at the top, whose directories each have a symlink beside them."""
 
     fanout: tuple[int, ...]
     names: str | int = SURVEY
+    links: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.fanout:
             raise SpecError("a shape needs at least one level of directories")
         if any(f < 1 for f in self.fanout):
             raise SpecError("every fan-out must be at least 1")
+        if any(not 0 <= k < len(self.fanout) for k in self.links):
+            raise SpecError("a shape's links must be at levels it has")
 
     @property
     def depth(self) -> int:
@@ -62,13 +71,18 @@ class Shape:
 
     @property
     def entries(self) -> int:
-        """Return how many entries the tree has below its root: every directory
-        at every level, and the target files."""
-        total, width = 0, 1
-        for f in self.fanout:
-            width *= f
-            total += width
-        return total + self.leaves
+        """Return how many entries the tree has below its root, leaving out the
+        symlinks: every directory at every level, and the target files."""
+        return sum(self._width(k) for k in range(self.depth)) + self.leaves
+
+    @property
+    def symlinks(self) -> int:
+        """Return how many symlinks the tree has."""
+        return sum(self._width(k) for k in self.links)
+
+    def _width(self, level: int) -> int:
+        """Return how many directories the tree has at level."""
+        return math.prod(self.fanout[: level + 1])
 
 
 # How many directories each branching level holds. 6 is the median number of
@@ -99,25 +113,104 @@ def shape_for(depth: int, entries: int, names: str | int = SURVEY) -> Shape:
 
 def generate(shape: Shape, seed: int) -> tuple[Tree, list[str]]:
     """Return the tree that shape and seed determine, and the path of each of
-    its target files, in the order they were drawn."""
+    its target files, in the order they were drawn. The symlinks' names are
+    drawn last, so a shape's directories and files are the same whichever
+    levels have links."""
     names = NameGen(random.Random(seed), shape.names, DEFAULT_CHARS)
     level = [""]  # the directories at the current level, as paths from the root
+    levels = []
     for f in shape.fanout:
         level = [
             f"{parent}/{name}" if parent else name
             for parent in level
             for name in (names.fresh(parent, "dir") for _ in range(f))
         ]
+        levels.append(level)
     tree = Tree()
     files = []
     for directory in level:
         path = f"{directory}/{names.fresh(directory, 'file')}"
         tree.add(Entry(path, "file"))  # adds every directory above it too
         files.append(path)
+    for k in shape.links:
+        for directory in levels[k]:
+            parent, slash, name = directory.rpartition("/")
+            tree.add(Entry(parent + slash + names.fresh(parent, "dir"), "symlink", name))
     return tree, files
 
 
-def dentries_of(paths: list[str]) -> set[str]:
+def links_of(tree: Tree) -> dict[str, str]:
+    """Return the path of the symlink beside each directory of a generated tree
+    that has one, by the directory's path."""
+    out = {}
+    for e in tree.entries.values():
+        if e.kind == "symlink":
+            parent, slash, _ = e.path.rpartition("/")
+            out[parent + slash + e.link] = e.path
+    return out
+
+
+def spread(depth: int, n: int) -> list[int]:
+    """Return n different levels spread evenly over a path of depth
+    directories."""
+    if not 0 <= n <= depth:
+        raise SpecError(f"a path of {depth} directories can't have {n} of them chosen")
+    return [(2 * i + 1) * depth // (2 * n) for i in range(n)]
+
+
+def neighbors_of(tree: Tree) -> dict[str, str]:
+    """Return, for each directory of a generated tree, the directory drawn
+    after it in the same parent, and for the last one the first. A directory
+    with no other beside it is its own neighbor."""
+    beside: dict[str, list[str]] = defaultdict(list)
+    for e in tree.entries.values():
+        if e.kind == "dir":
+            beside[e.path.rpartition("/")[0]].append(e.path)
+    return {d: ds[(i + 1) % len(ds)] for ds in beside.values() for i, d in enumerate(ds)}
+
+
+@dataclass(frozen=True)
+class Route:
+    """How requests reach a tree's files. symlinks of the directories on the way
+    are named by the links beside them, and before dotdots of them the request
+    enters the directory's neighbor and steps back out with "..". Where the
+    tree doesn't branch, that neighbor is the directory itself. links and
+    neighbors are the tree's, from links_of and neighbors_of."""
+
+    links: Mapping[str, str]
+    neighbors: Mapping[str, str]
+    symlinks: int = 0
+    dotdots: int = 0
+
+    def _on(self, file: str, beside: Mapping[str, str], n: int) -> dict[int, str]:
+        """Return what beside gives for n directories spread over file's path,
+        by level."""
+        dirs = file.split("/")[:-1]
+        return {k: beside["/".join(dirs[: k + 1])] for k in spread(len(dirs), n)}
+
+    def request(self, file: str) -> str:
+        """Return the request that opens file."""
+        *parts, name = file.split("/")
+        for k, link in self._on(file, self.links, self.symlinks).items():
+            parts[k] = link.rpartition("/")[2]
+        detours = self._on(file, self.neighbors, self.dotdots)
+        out = []
+        for k, part in enumerate(parts):
+            if k in detours:
+                out += [detours[k].rpartition("/")[2], ".."]
+            out.append(part)
+        return "/".join([*out, name])
+
+    def touches(self, file: str) -> set[str]:
+        """Return every entry that a lookup of the request for file touches."""
+        return (
+            dentries_of([file])
+            | set(self._on(file, self.links, self.symlinks).values())
+            | set(self._on(file, self.neighbors, self.dotdots).values())
+        )
+
+
+def dentries_of(paths: Iterable[str]) -> set[str]:
     """Return every entry a lookup of each path touches: each of its prefixes,
     the path itself included. The paths must have no symlinks or .. in them."""
     touched: set[str] = set()
@@ -127,15 +220,20 @@ def dentries_of(paths: list[str]) -> set[str]:
     return touched
 
 
-def working_set(files: list[str], dentries: int, seed: int) -> tuple[list[str], int]:
+def working_set(
+    files: list[str], dentries: int, seed: int, route: Route | None = None
+) -> tuple[list[str], int]:
     """Return target files chosen at random from files, using seed, adding one
-    at a time until their paths touch at least dentries distinct entries, and
-    the exact number they touch. Raise SpecError if all of files touch fewer."""
+    at a time until the requests for them touch at least dentries distinct
+    entries, and the exact number they touch. The requests take route, or, if
+    it is None, the files' own paths. Raise SpecError if all of files touch
+    fewer."""
+    route = route or Route({}, {})
     order = list(files)
     random.Random(seed).shuffle(order)
     touched: set[str] = set()
     for n, path in enumerate(order, 1):
-        touched |= dentries_of([path])
+        touched |= route.touches(path)
         if len(touched) >= dentries:
             return order[:n], len(touched)
     raise SpecError(

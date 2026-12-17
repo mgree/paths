@@ -43,7 +43,15 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> trees.Built:
     st = (root / FILES[0]).stat()
     cell = trees.Cell(3, trees.WorkingSet.HALF_L2)
     return trees.Built(
-        "tmpfs", cell, str(root), cwd, FILES[0], (st.st_dev, st.st_ino), requests, len(FILES)
+        "tmpfs",
+        cell,
+        str(root),
+        cwd,
+        FILES[0],
+        FILES[0],
+        (st.st_dev, st.st_ino),
+        requests,
+        len(FILES),
     )
 
 

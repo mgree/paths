@@ -129,6 +129,9 @@ with `perf stat`.)
 The first version builds what the depth and working-set sweeps need, and no
 more: one tree for each depth level (1, 4, 16, 64, and over `PATH_MAX` with
 200-byte names), each leaf directory holding one target file, and no filler.
+The sweeps of symlinks and `..` add one link beside each directory at the
+levels they need. Their `..` steps go into the next directory beside the one on
+the path, `e/../d`, where the tree branches, and are `d/../d` where it doesn't.
 Filler matters most for cold-cache and ext4 lookups, which come later.
 
 ## Trees in a forest

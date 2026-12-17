@@ -30,7 +30,10 @@ as future ones will, so it improves as sessions accumulate.
     python -m analysis.bootstrap [results/sessions/bench-<time>.jsonl ...]
         [--draws N] [--precision 0.05] [--seed N] [--out FILE]
 
-With no sessions named, it uses every session in results/sessions.
+With no sessions named, it uses every session in results/sessions. Sessions
+that timed different cells, because they ran different sweeps, aren't
+combined: their trees differ, even for a cell they share. Each set of cells
+gets its own table.
 
 Every session must qualify (harness.qualify), and all of them must have run
 the same drivers, file for file, on the same machine set up the same way:
@@ -99,11 +102,12 @@ def t_975(df: int) -> float:
 
 def setup(records: list[dict]) -> dict:
     """Return what a qualifying session ran and how its machine was set up:
-    the hash of each file each driver ran, the fields of MACHINE_FIELDS, the
-    CPU and caches it was pinned to, and the speed that CPU was limited to,
-    which is the same for every run of a qualifying session."""
+    its cells, the hash of each file each driver ran, the fields of
+    MACHINE_FIELDS, the CPU and caches it was pinned to, and the speed that CPU
+    was limited to, which is the same for every run of a qualifying session."""
     header = records[0]
-    out: dict = {f"{d['name']} driver": d["sha256"] for d in header["drivers"]}
+    out: dict = {"cells": sorted(cell_name(c) for c in header["cells"])}
+    out |= {f"{d['name']} driver": d["sha256"] for d in header["drivers"]}
     out |= {k: header["machine"].get(k) for k in MACHINE_FIELDS}
     out["pinned_to"] = header["pinned_to"]
     out["max_khz"] = next(
@@ -127,6 +131,15 @@ def differences(sessions: list[list[dict]], names: list[str]) -> list[str]:
                 + "; ".join(f"{v} in {', '.join(ns)}" for v, ns in by_value.items())
             )
     return found
+
+
+def by_cells(sessions: list[list[dict]]) -> list[list[int]]:
+    """Return the sessions' positions in the list, grouped by the cells they
+    timed."""
+    groups: dict[str, list[int]] = defaultdict(list)
+    for i, records in enumerate(sessions):
+        groups[json.dumps(setup(records)["cells"])].append(i)
+    return list(groups.values())
 
 
 def log_ratios(records: list[dict]) -> dict[Key, dict[int, float]]:
@@ -263,6 +276,28 @@ def main(argv: list[str] | None = None) -> None:
         if found:
             raise SystemExit(f"{f} doesn't qualify:\n" + "\n".join(f"  {why}" for why in found))
         sessions.append(records)
+    groups = by_cells(sessions)
+    rows = []
+    for n, group in enumerate(groups):
+        if n:
+            print()
+        rows += report(
+            [files[i] for i in group],
+            [sessions[i] for i in group],
+            args.draws,
+            args.precision,
+            args.seed,
+        )
+    if args.out:
+        args.out.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def report(
+    files: list[Path], sessions: list[list[dict]], draws: int, precision: float, seed: int
+) -> list[dict]:
+    """Print a table of the ratios of sessions that timed the same cells, read
+    from files, and return its rows. Stop the program if the sessions' setups
+    differ."""
     found = differences(sessions, [f.name for f in files])
     if found:
         raise SystemExit(
@@ -276,7 +311,7 @@ def main(argv: list[str] | None = None) -> None:
             file=sys.stderr,
         )
     # A precision p on the ratio is a precision of log(1 + p) on its log.
-    rows, missing = intervals(sessions, args.draws, math.log1p(args.precision), args.seed)
+    rows, missing = intervals(sessions, draws, math.log1p(precision), seed)
     for key in missing:
         print(f"left out, not in every session: {' / '.join(key)}", file=sys.stderr)
     several = len(sessions) >= 2
@@ -298,8 +333,7 @@ def main(argv: list[str] | None = None) -> None:
                 f" {need if need is not None else f'>{MOST_SESSIONS}':>5}"
             )
         print(line)
-    if args.out:
-        args.out.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return rows
 
 
 if __name__ == "__main__":

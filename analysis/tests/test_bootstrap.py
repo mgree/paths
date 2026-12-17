@@ -130,6 +130,11 @@ def test_sessions_with_different_machines_or_drivers_are_told_apart():
     times = {"string-concat": [1024], "walk-beneath": [2048]}
     base = session(times)
     assert bootstrap.differences([base, session(times)], ["a", "b"]) == []
+    other_cells = session(times)
+    other_cells[0]["cells"].append({**CELL, "symlinks": 4, "fails": {"c": {}}})
+    (line,) = bootstrap.differences([base, other_cells], ["a", "b"])
+    assert line.startswith("cells differs")
+    assert bootstrap.by_cells([base, other_cells, session(times)]) == [[0, 2], [1]]
     faster = session(times, khz=3_200_000)
     (line,) = bootstrap.differences([base, faster], ["a", "b"])
     assert line.startswith("max_khz differs") and "3200000 in b" in line

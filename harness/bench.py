@@ -1,7 +1,7 @@
 """This module times every driver's strategies on the cells of the benchmark's
 sweeps, and writes the results to a JSONL file. One invocation is a session, and writes
 one file. sweeps.toml lists the sweeps: each changes one setting of a baseline
-cell, the depth of the requests or their working set. A session makes several
+cell, such as the depth of the requests or their working set. A session makes several
 runs of each strategy on each cell and target, and each run is one driver
 process.
 

@@ -2,8 +2,8 @@
 building trees: bench mode is turned off and the trees are removed after any
 step fails, and the session fails if bench mode doesn't turn off; the timing
 and the counting run while the trees exist; and the timing uses the check
-from the same session, and the timing and the counting the same trees and
-seed."""
+from the same session, and the timing and the counting the same trees, seed
+and sweeps."""
 
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -14,6 +14,7 @@ from harness import session
 
 STAMP = "20261213T000000Z"
 SEED = 42
+SWEEPS = Path("/some/sweeps.toml")
 
 
 def fake(fail: str | None = None) -> tuple[list[str], list[list[str]], session.Run, session.Trees]:
@@ -28,8 +29,8 @@ def fake(fail: str | None = None) -> tuple[list[str], list[list[str]], session.R
         return 1 if fail and fail in command else 0
 
     @contextmanager
-    def trees(manifest: Path, seed: int) -> Generator[None]:
-        assert STAMP in manifest.name and seed == SEED
+    def trees(manifest: Path, seed: int, sweeps_file: Path) -> Generator[None]:
+        assert STAMP in manifest.name and seed == SEED and sweeps_file == SWEEPS
         steps.append("trees built")
         try:
             yield
@@ -52,7 +53,7 @@ def value(command: list[str], option: str) -> str:
 
 def test_a_session_times_and_counts_on_its_own_check_trees_and_seed():
     steps, commands, run, trees = fake()
-    assert session.session(STAMP, 3, SEED, run, trees) == 0
+    assert session.session(STAMP, 3, SEED, SWEEPS, run, trees) == 0
     by_step = {step(c): c for c in commands}
     check, timed, counted = (
         by_step[m] for m in ("runner.check", "harness.bench", "harness.syscalls")
@@ -64,9 +65,10 @@ def test_a_session_times_and_counts_on_its_own_check_trees_and_seed():
     # trees and seed.
     for m in ("harness.bench", "harness.syscalls"):
         assert steps.index("trees built") < steps.index(m) < steps.index("trees removed")
-    for option in ("--trees", "--seed"):
+    for option in ("--trees", "--seed", "--sweeps"):
         assert value(timed, option) == value(counted, option)
     assert value(timed, "--seed") == str(SEED)
+    assert value(timed, "--sweeps") == str(SWEEPS)
     assert all(STAMP in value(c, "--out") for c in (check, timed, counted))
 
 
@@ -75,7 +77,7 @@ def test_bench_mode_is_turned_off_and_the_trees_removed_after_a_step_fails(faili
     # Turning bench mode on can fail after it has changed the machine, so off
     # runs even then.
     steps, _, run, trees = fake(fail=failing)
-    assert session.session(STAMP, 3, SEED, run, trees) == 1
+    assert session.session(STAMP, 3, SEED, SWEEPS, run, trees) == 1
     assert "benchmode off" in steps
     assert ("trees built" in steps) == ("trees removed" in steps)
     assert "harness.syscalls" not in steps
@@ -83,5 +85,5 @@ def test_bench_mode_is_turned_off_and_the_trees_removed_after_a_step_fails(faili
 
 def test_a_session_fails_if_bench_mode_doesnt_turn_off():
     steps, _, run, trees = fake(fail="off")
-    assert session.session(STAMP, 3, SEED, run, trees) == 1
+    assert session.session(STAMP, 3, SEED, SWEEPS, run, trees) == 1
     assert "harness.qualify" not in steps

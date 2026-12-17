@@ -7,7 +7,10 @@ whether the timing qualifies. Its files share one timestamp:
     results/raw/bench-<time>.jsonl     harness.bench, using that check and those trees
     results/raw/syscalls-<time>.jsonl  harness.syscalls, on the same trees
 
-    python -m harness.session [--runs N] [--seed N]
+    python -m harness.session [--runs N] [--seed N] [--sweeps FILE]
+
+It times and counts the cells of sweeps.toml, unless --sweeps names another
+file, such as harness/path-sweeps.toml.
 
 It asks for sudo's password once, at the start, and renews sudo's timestamp
 every minute until it ends, so that bench mode can be turned on and off, and
@@ -58,7 +61,7 @@ CGROUP = Path("/sys/fs/cgroup") / system.CGROUP_NAME
 RENEW_SECONDS = 60
 
 Run = Callable[[list[str]], int]
-Trees = Callable[[Path, int], AbstractContextManager[None]]
+Trees = Callable[[Path, int, Path], AbstractContextManager[None]]
 
 
 def run(command: list[str]) -> int:
@@ -68,11 +71,11 @@ def run(command: list[str]) -> int:
 
 
 @contextmanager
-def shared_trees(manifest: Path, seed: int) -> Generator[None]:
-    """Build the trees of every cell of the sweeps on every target, from seed,
-    sized for the caches of the CPU bench mode pins the timing to, and
-    describe them in manifest. Remove them on leaving."""
-    sweeps = trees.load_sweeps(trees.SWEEPS)
+def shared_trees(manifest: Path, seed: int, sweeps_file: Path) -> Generator[None]:
+    """Build the trees of every cell of the sweeps in sweeps_file on every
+    target, from seed, sized for the caches of the CPU bench mode pins the
+    timing to, and describe them in manifest. Remove them on leaving."""
+    sweeps = trees.load_sweeps(sweeps_file)
     cells = list(dict.fromkeys(c for cs in sweeps.values() for c in cs))
     targets = list(trees.TARGETS)
     caches = system.caches(system.bench_cpu())
@@ -104,17 +107,24 @@ def sudo_kept_alive() -> Generator[None]:
 
 
 def session(
-    stamp: str, runs: int, seed: int, run: Run = run, build_trees: Trees = shared_trees
+    stamp: str,
+    runs: int,
+    seed: int,
+    sweeps_file: Path,
+    run: Run = run,
+    build_trees: Trees = shared_trees,
 ) -> int:
-    """Make the session whose files are named with stamp, on trees built from
-    seed, and return the exit status: 0 if every step succeeded and the timing
-    qualifies."""
+    """Make the session whose files are named with stamp, of the sweeps in
+    sweeps_file, on trees built from seed, and return the exit status: 0 if
+    every step succeeded and the timing qualifies."""
     python = sys.executable
     check = results.RESULTS / f"check-{stamp}.jsonl"
     manifest = results.RESULTS / f"trees-{stamp}.json"
     timed = results.RESULTS / f"bench-{stamp}.jsonl"
     counts = results.RESULTS / f"syscalls-{stamp}.jsonl"
-    on_trees = ["--no-build", "--seed", str(seed), "--trees", str(manifest)]
+    on_trees = [
+        "--no-build", "--seed", str(seed), "--sweeps", str(sweeps_file), "--trees", str(manifest),
+    ]  # fmt: skip
     steps = [
         [
             BENCHMODE, "run", "--",
@@ -131,7 +141,7 @@ def session(
             run([BENCHMODE, "on"]) == 0
             and run([python, "-m", "runner.check", "--out", str(check)]) == 0
         ):
-            with build_trees(manifest, seed):
+            with build_trees(manifest, seed, sweeps_file):
                 ok = all(run(command) == 0 for command in steps)
     finally:
         if run([BENCHMODE, "off"]) != 0:
@@ -153,7 +163,17 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument(
         "--seed", type=int, help="the seed the trees are built from (default: chosen at random)"
     )
+    p.add_argument(
+        "--sweeps",
+        type=Path,
+        default=trees.SWEEPS,
+        help=f"the sweeps to run (default {trees.SWEEPS})",
+    )
     args = p.parse_args(argv)
+    # The steps run from the repository root, so they need the full path. A
+    # mistake in the file should stop the session now, not after the checks.
+    sweeps_file = args.sweeps.resolve()
+    trees.load_sweeps(sweeps_file)
     if results.git("status", "--porcelain"):
         sys.exit("The tree has uncommitted changes; commit them first.")
     if CGROUP.exists():
@@ -163,7 +183,7 @@ def main(argv: list[str] | None = None) -> None:
     print(f"session {stamp}, trees from seed {seed}", file=sys.stderr)
     results.RESULTS.mkdir(parents=True, exist_ok=True)
     with sudo_kept_alive():
-        status = session(stamp, args.runs, seed)
+        status = session(stamp, args.runs, seed, sweeps_file)
     sys.exit(status)
 
 

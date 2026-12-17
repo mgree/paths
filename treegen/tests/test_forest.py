@@ -8,7 +8,17 @@ random. A test's id names its seed, so a failure can be rerun with it."""
 import random
 
 import pytest
-from treegen.forest import FANOUT, Shape, dentries_of, generate, shape_for, working_set
+from treegen.forest import (
+    FANOUT,
+    Route,
+    Shape,
+    dentries_of,
+    generate,
+    links_of,
+    neighbors_of,
+    shape_for,
+    working_set,
+)
 from treegen.spec import SpecError
 
 SHAPES = [
@@ -50,6 +60,45 @@ def test_a_working_set_is_the_fewest_paths_that_reach_its_size(seed):
         chosen, count = working_set(files, size, seed)
         assert count == len(dentries_of(chosen)) >= size
         assert len(dentries_of(chosen[:-1])) < size
+
+
+@with_seeds
+def test_links_leave_the_directories_and_files_alone_and_count_as_touched(seed):
+    plain, files = generate(Shape((4, 4, 4, 1, 1)), seed)
+    tree, same_files = generate(Shape((4, 4, 4, 1, 1), links=(1, 3)), seed)
+    assert same_files == files
+    links = {p for p, e in tree.entries.items() if e.kind == "symlink"}
+    assert tree.entries.keys() - links == plain.entries.keys()
+    beside = links_of(tree)
+    chosen, count = working_set(files, 30, seed, Route(beside, {}, symlinks=2))
+    # Two links of five directories are beside the second and the fourth.
+    used = {beside["/".join(f.split("/")[:n])] for f in chosen for n in (2, 4)}
+    assert count == len(dentries_of(chosen)) + len(used) >= 30
+
+
+@with_seeds
+def test_dotdots_step_into_another_directory_where_the_tree_branches(seed):
+    tree, files = generate(Shape((4, 4, 1, 1)), seed)
+    dirs = {p for p, e in tree.entries.items() if e.kind == "dir"}
+    route = Route({}, neighbors_of(tree), dotdots=4)
+    for f in files:
+        at: list[str] = []  # the directories the lookup is in
+        visited = set()
+        detours = []
+        parts = route.request(f).split("/")
+        for part, after in zip(parts, parts[1:], strict=False):
+            if part == "..":
+                at.pop()
+                continue
+            at.append(part)
+            visited.add("/".join(at))
+            assert "/".join(at) in dirs
+            if after == "..":
+                detours.append("/".join(at))
+        assert "/".join([*at, parts[-1]]) == f
+        assert visited | {f} == route.touches(f)
+        # The top two levels branch, and the bottom two don't.
+        assert [f.startswith(d + "/") for d in detours] == [False, False, True, True]
 
 
 def test_a_tree_too_small_for_the_working_set_is_refused():
