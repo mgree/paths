@@ -26,10 +26,14 @@ driver with an entry in BASELINES: each strategy's time per call as a
 multiple of its own language's plain join, one panel per language. They
 draw from every session in results/sessions that analysis.bootstrap would
 combine with the one named, and give each ratio's 95% confidence interval
-in its tooltip. The other figures draw one session and one driver, named
-with --driver.
+in its tooltip. The figures ratios-symlinks and ratios-dotdots draw the
+same way, from the sweeps of path-sweeps.toml, which run in sessions of
+their own: the newest such session in results/sessions, and every session
+that analysis.bootstrap would combine with it. The other figures draw one
+session and one driver, named with --driver.
 
-With no session named, the module draws the newest one in results/sessions.
+With no session named, the module draws the newest one in results/sessions
+with the depth sweep.
 
     python -m analysis.figures [results/sessions/bench-<time>.jsonl] [--syscalls FILE] [--out DIR]
 """
@@ -148,6 +152,9 @@ def rows(records: list[dict], driver: str) -> list[dict]:
                 "depth": cell["depth"],
                 "working_set": cell["working_set"],
                 "names": cell["names"],
+                # Sessions from before the sweeps of symlinks and .. don't have these.
+                "symlinks": cell.get("symlinks", 0),
+                "dotdots": cell.get("dotdots", 0),
                 "entries": cell["entries"],
                 "sweeps": cell["sweeps"],
                 "strategy": strategy,
@@ -238,6 +245,31 @@ def working_set_sweep(data: list[dict]) -> Sweep:
 
     levels = list(dict.fromkeys(level(r) for r in sorted(picked, key=lambda r: r["entries"])))
     return Sweep(picked, level, levels, "working set (entries)", "working set", "depth 16")
+
+
+def symlinks_sweep(data: list[dict]) -> Sweep:
+    """Return the sweep of symlinks on the path, fewest first."""
+    return _path_sweep(data, "symlinks", "symlinks on the path")
+
+
+def dotdots_sweep(data: list[dict]) -> Sweep:
+    """Return the sweep of ".." steps on the path, fewest first."""
+    return _path_sweep(data, "dotdots", "steps into a directory and back out with ..")
+
+
+def _path_sweep(data: list[dict], setting: str, measure: str) -> Sweep:
+    """Return the sweep named setting, which path-sweeps.toml names after the
+    setting it varies."""
+    picked = [r for r in data if setting in r["sweeps"] and r["semantics"] == "beneath"]
+
+    def level(r: dict) -> str:
+        return str(r[setting])
+
+    levels = [str(n) for n in sorted({r[setting] for r in picked})]
+    names = {"symlinks": "symlinks", "dotdots": ".. steps"}
+    return Sweep(
+        picked, level, levels, measure, names[setting], "depth 16, working set half the L3"
+    )
 
 
 # A label expression that breaks a level's name into lines at each "|".
@@ -1636,9 +1668,16 @@ def language_ratios(
     percent at most. Color gives the mechanism, as in the syscalls figure.
     Every panel shares one log scale, so panels compare directly. Each
     ratio's 95% confidence interval is too short to see on this scale, at a
-    few pixels or less, so it shows only in the point's tooltip."""
+    few pixels or less, so it shows only in the point's tooltip. A strategy
+    without a ratio at every level, because it fails some level's fixture, is
+    left out, and the subtitle names it."""
     picked = ratio_rows(records, sweep_of, intervals)
     levels, measure, name, fixed = (picked[0][k] for k in ("levels", "measure", "name", "fixed"))
+    at = _group(picked, ("driver", "strategy"))
+    partial_strategies = [
+        f"{d}/{s}" for (d, s), rs in at.items() if {r["level"] for r in rs} != set(levels)
+    ]
+    picked = [r for r in picked if f"{r['driver']}/{r['strategy']}" not in partial_strategies]
     lines = [
         {**group[0], "ratio": _geometric_mean([r["ratio"] for r in group])}
         for group in _group(picked, ("driver", "strategy", "level")).values()
@@ -1731,6 +1770,14 @@ def language_ratios(
                     f"each ratio is pooled over {plural(sessions, 'session')}",
                     "-in-root twins and openat2-walk are left out: below PATH_MAX they cost"
                     " what their -beneath twins and openat2 do",
+                    *(
+                        [
+                            f"{', '.join(partial_strategies)} fail some levels' correctness"
+                            " fixture, so they are left out"
+                        ]
+                        if partial_strategies
+                        else []
+                    ),
                 ],
                 anchor="start",
             )
@@ -1748,6 +1795,12 @@ def has_depth_sweep(session: Path) -> bool:
     """Return whether session timed the depth sweep, which most figures draw."""
     with session.open() as f:
         return "depth" in json.loads(f.readline())["sweeps"]
+
+
+def has_path_sweeps(session: Path) -> bool:
+    """Return whether session timed the sweeps of path-sweeps.toml."""
+    with session.open() as f:
+        return "symlinks" in json.loads(f.readline())["sweeps"]
 
 
 def pooled(session: Path, records: list[dict]) -> list[tuple[Path, list[dict]]]:
@@ -1906,6 +1959,33 @@ def main(argv: list[str] | None = None) -> None:
         ("ratios-working-set", working_set_sweep),
     ):
         charts[name] = partial(language_ratios, records, sweep_of, found, len(together))
+    path_sessions = [f for f in sorted(SESSIONS.glob("bench-*.jsonl")) if has_path_sweeps(f)]
+    if not path_sessions:
+        sources["sessions for symlinks and .."] = f"none in {SESSIONS}"
+    else:
+        newest = path_sessions[-1]
+        path_records = [json.loads(line) for line in newest.read_text().splitlines()]
+        found_problems = problems(path_records)
+        if found_problems:
+            raise SystemExit(
+                f"{newest} doesn't qualify:\n" + "\n".join(f"  {why}" for why in found_problems)
+            )
+        path_together = pooled(newest, path_records)
+        sources["sessions for symlinks and .."] = (
+            f"{plural(len(path_together), 'session')} with the same setup: "
+            + ", ".join(f.name for f, _ in path_together)
+        )
+        path_rows, _ = bootstrap.intervals(
+            [r for _, r in path_together], RATIO_DRAWS, math.log1p(0.05), seed=0
+        )
+        path_found = {(r["driver"], r["target"], r["cell"], r["strategy"]): r for r in path_rows}
+        for name, sweep_of in (
+            ("ratios-symlinks", symlinks_sweep),
+            ("ratios-dotdots", dotdots_sweep),
+        ):
+            charts[name] = partial(
+                language_ratios, path_records, sweep_of, path_found, len(path_together)
+            )
     # The names are right-aligned, so the paths after them line up.
     width = max(len(what) for what in sources) + 1
     for what, where in sources.items():
