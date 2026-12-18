@@ -140,6 +140,7 @@ def test_has_outside_or_not_an_escape(fx):
 
 MINIMAL = {
     "hazard": "h",
+    "threat": "tree",
     "about": "a",
     "request": {"op": "read", "path": "x"},
     "expect": {"result": "refused"},
@@ -148,6 +149,7 @@ MINIMAL = {
 
 NS = {"root": {"dirs": ["p"]}}
 RACE = {
+    "threat": "concurrent",
     "root": {"files": ["f"], "symlinks": {"l": "f"}},
     "race": {"exchange": ["root:f", "root:l"]},
 }
@@ -234,6 +236,25 @@ RACE = {
             "different filesystems",
         ),
         ({**NS, "mounts": [{"at": "p", "type": "proc", "from": "root:p"}]}, "only bind"),
+        ({"threat": None}, "threat must be one of"),
+        ({"threat": "benign", "root": {"fifos": ["p"]}}, "'p' is a FIFO"),
+        (
+            {"threat": "request", "root": {"files": ["f"], "hardlinks": {"h": "root:f"}}},
+            "'h' is a hard link",
+        ),
+        ({"threat": "benign", "root": {"symlinks": {"l": "a/../../x"}}}, "climbs out"),
+        ({"threat": "benign", "root": {"symlinks": {"l": "{sandbox}/x"}}}, "outside the root"),
+        ({"threat": "benign", "root": {"symlinks": {"l": "/etc"}}}, "outside the root"),
+        (
+            {
+                "threat": "request",
+                "root": {"dirs": ["p"], "symlinks": {"l": "p/self/root"}},
+                "mounts": [{"at": "p", "type": "proc"}],
+            },
+            "into the proc mount",
+        ),
+        ({"threat": "concurrent"}, "race exactly when"),
+        ({**RACE, "threat": "tree"}, "race exactly when"),
         ({**RACE, "race": {"exchange": ["root:f"]}}, "two entries"),
         ({**RACE, "race": {"exchange": ["root:f", "root:no"]}}, "root:no, which is not declared"),
         ({**RACE, "race": {"exchange": ["root:f", "root:f"]}}, "twice"),
@@ -346,6 +367,7 @@ def test_format_example_is_valid():
 
 SNAPSHOT_FX = {
     "hazard": "h",
+    "threat": "tree",
     "about": "a",
     "outside": {
         "files": ["secret", "locked/inner"],

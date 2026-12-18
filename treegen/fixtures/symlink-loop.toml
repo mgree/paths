@@ -1,4 +1,5 @@
 hazard = "Symlink loops"
+threat = "tree"
 about = """Two links that name each other. Every strategy must stop with ELOOP; one that \
 follows links without counting them never finishes."""
 

@@ -1,4 +1,5 @@
 hazard = "TOCTOU"
+threat = "concurrent"
 about = """A directory on the path and an empty directory outside trade places, over and \
 over, while the strategy reads d/a/b/f. No symlink leads out and the request has no .., \
 so nothing can reach outside the root: every call should open the root's f, or fail \

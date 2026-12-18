@@ -1,4 +1,5 @@
 hazard = "Hard links"
+threat = "tree"
 about = """A hard link is the outside file itself, so no path check can see that writing h \
 truncates a file outside the root. Both are accepted: refusing needs an st_nlink \
 policy (refuse files with other names), which privileged writers such as Postfix's \

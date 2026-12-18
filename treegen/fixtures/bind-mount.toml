@@ -1,4 +1,5 @@
 hazard = "Mount points"
+threat = "benign"
 about = """A directory inside the root is a bind mount of one outside it. Lookup follows \
 mounts, so scoped lookup opens the outside file as if it were inside; RESOLVE_NO_XDEV \
 refuses it. Both are accepted, since only a privileged user can create the mount \

@@ -1,4 +1,5 @@
 hazard = "Dangling symlinks"
+threat = "tree"
 about = """write creates whatever a dangling final symlink names. This one climbs out of the \
 root, so its target must not be created outside: beneath refuses, and in-root clamps \
 the .. at the root and creates the file inside."""

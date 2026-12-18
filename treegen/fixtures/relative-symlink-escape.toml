@@ -1,4 +1,5 @@
 hazard = "Symlink escape"
+threat = "tree"
 about = """A symlink need not be absolute to escape: relative text with enough .. climbs out of \
 the root."""
 

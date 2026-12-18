@@ -1,4 +1,5 @@
 hazard = "Symlink hop limit"
+threat = "tree"
 about = """One link more than Linux follows in one lookup, so the kernel says ELOOP. A userspace \
 walk must stop at the same count, or it disagrees with openat2 at the boundary."""
 

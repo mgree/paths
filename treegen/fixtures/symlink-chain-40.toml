@@ -1,4 +1,5 @@
 hazard = "Symlink hop limit"
+threat = "benign"
 about = """Forty chained links, the most Linux follows in one lookup, end at a file. Control for \
 symlink-chain-41: a walk that stops sooner than the kernel refuses this."""
 

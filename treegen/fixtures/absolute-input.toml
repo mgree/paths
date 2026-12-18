@@ -1,4 +1,5 @@
 hazard = "Joining onto an absolute path"
+threat = "request"
 about = """An absolute request names a host path, not one inside the root. Beneath strategies \
 must refuse it; in-root strategies read it as relative to the root."""
 

@@ -1,4 +1,5 @@
 hazard = "Symlink escape"
+threat = "tree"
 about = """O_EXCL guards only the last component, as O_NOFOLLOW does, so newfile through a \
 symlinked middle directory creates a file outside the root. Contrast \
 dangling-symlink-newfile, where the symlink is the last component and O_EXCL refuses it."""

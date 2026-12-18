@@ -250,6 +250,7 @@ def build(
             fx = Fixture(
                 name=f"bench-depth{depth}" + (f"-names{names}" if names else ""),
                 hazard="none",
+                threat="benign",
                 about="A benchmark tree.",
                 root_name="root",
                 requires=(),

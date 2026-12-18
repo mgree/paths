@@ -22,6 +22,11 @@ KINDS = ("dir", "file", "fifo", "symlink", "hardlink")
 TreeName = Literal["root", "outside"]
 TREES: tuple[TreeName, ...] = get_args(TreeName)
 REQUIRES = ("nonroot", "userns", "linux")
+# The least an attacker must control for a fixture to matter, from nothing
+# (benign) to changing the tree during the lookup. Each includes the ones
+# before it. FORMAT.md says what each means.
+Threat = Literal["benign", "request", "tree", "concurrent"]
+THREATS: tuple[Threat, ...] = get_args(Threat)
 # read: O_RDONLY, the file must exist. newfile: O_WRONLY|O_CREAT|O_EXCL, the
 # name must not exist. write: O_WRONLY|O_CREAT|O_TRUNC, as creat(2) and the
 # shell's > do. It creates or truncates the file, and follows a final symlink.
@@ -133,6 +138,7 @@ class Mount:
 class Fixture:
     name: str
     hazard: str
+    threat: Threat
     about: str
     root_name: str
     requires: tuple[str, ...]
@@ -380,6 +386,37 @@ def parse_race(
     return Race((a, b))
 
 
+def _planted(root: Tree, mounts: tuple[Mount, ...]) -> str | None:
+    """Return the first root entry that only an attacker would plant, saying
+    why, or None. Such entries are FIFOs, hard links, and symlinks whose text
+    leads out of the root or into a proc mount. The text is read as it is
+    written: a link that leads through another link isn't followed."""
+    procs = [m.at for m in mounts if m.type == "proc"]
+    for path, e in root.entries.items():
+        if e.kind in ("fifo", "hardlink"):
+            return f"{path!r} is a {'FIFO' if e.kind == 'fifo' else 'hard link'}"
+        if e.kind != "symlink":
+            continue
+        text = e.link
+        if text.startswith("{root}"):
+            parts = text.removeprefix("{root}").split("/")
+        elif text.startswith(("/", "{sandbox}")):
+            return f"symlink {path!r} names a path outside the root"
+        else:
+            parts = path.split("/")[:-1] + text.split("/")
+        inside: list[str] = []
+        for part in parts:
+            if part == "..":
+                if not inside:
+                    return f"symlink {path!r} climbs out of the root"
+                inside.pop()
+            elif part not in ("", "."):
+                inside.append(part)
+        if any(inside[: len(p.split("/"))] == p.split("/") for p in procs):
+            return f"symlink {path!r} leads into the proc mount"
+    return None
+
+
 def _accepts_eagain(expects: tuple[Expect, ...]) -> bool:
     return any(e.result == "refused" or e.errno == "EAGAIN" for e in expects)
 
@@ -390,6 +427,7 @@ def parse_fixture(data: dict, name: str, source: str = "<fixture>") -> Fixture:
         data,
         {
             "hazard",
+            "threat",
             "about",
             "root_name",
             "requires",
@@ -405,6 +443,8 @@ def parse_fixture(data: dict, name: str, source: str = "<fixture>") -> Fixture:
     for k in ("hazard", "about"):
         if not isinstance(data.get(k), str) or not data[k]:
             raise SpecError(f"{source}: {k} is required")
+    if data.get("threat") not in THREATS:
+        raise SpecError(f"{source}: threat must be one of {', '.join(THREATS)}")
     root_name = data.get("root_name", "root")
     check_entry_path(root_name)
     if "/" in root_name:
@@ -422,6 +462,15 @@ def parse_fixture(data: dict, name: str, source: str = "<fixture>") -> Fixture:
     if mounts:
         requires += tuple(r for r in MOUNT_REQUIRES if r not in requires)
     race = parse_race(data["race"], root, outside, mounts, source) if "race" in data else None
+    if (race is not None) != (data["threat"] == "concurrent"):
+        raise SpecError(f"{source}: a fixture has a race exactly when its threat is concurrent")
+    if data["threat"] in ("benign", "request"):
+        planted = _planted(root, mounts)
+        if planted:
+            raise SpecError(
+                f"{source}: a {data['threat']} fixture has an entry only an attacker would "
+                f"plant: {planted}"
+            )
     if race:
         requires += tuple(r for r in RACE_REQUIRES if r not in requires)
         if isinstance(data.get("request"), dict) and data["request"].get("op") == "newfile":
@@ -455,6 +504,7 @@ def parse_fixture(data: dict, name: str, source: str = "<fixture>") -> Fixture:
     return Fixture(
         name=name,
         hazard=data["hazard"],
+        threat=data["threat"],
         about=data["about"],
         root_name=root_name,
         requires=requires,

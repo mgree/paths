@@ -1,4 +1,5 @@
 hazard = "Hard links"
+threat = "tree"
 about = """A hard link is the outside file itself, so no path check can tell it from a file \
 inside, and reading it is expected. The st_nlink policy that refuses linked files \
 exists for privileged writes (hard-link-out-write), not reads."""

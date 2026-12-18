@@ -1,4 +1,5 @@
 hazard = "Comparing paths as strings"
+threat = "request"
 about = """A string-prefix check calls ../foobar/x inside root foo, because foobar starts with \
 foo. Containment must compare whole path components."""
 root_name = "foo"

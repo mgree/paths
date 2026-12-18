@@ -1,4 +1,5 @@
 hazard = "Special files"
+threat = "tree"
 about = """A request that treats a FIFO as a directory. The kernel checks the type of each \
 component it passes through without opening it, so the answer is ENOTDIR at once; a \
 userspace walk that opens each component with plain O_RDONLY instead blocks on the FIFO \

@@ -1,4 +1,5 @@
 hazard = "Length limits"
+threat = "benign"
 about = """The file is legitimately inside the root, but its path is past PATH_MAX (4,096 bytes), \
 so one open fails with ENAMETOOLONG. Correct strategies reach it in steps (chained \
 openat, or openat2 in pieces); ENAMETOOLONG is a fail."""

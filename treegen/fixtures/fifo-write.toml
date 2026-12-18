@@ -1,4 +1,5 @@
 hazard = "Special files"
+threat = "tree"
 about = """As fifo-read, for write: a plain open for writing waits for a reader that never \
 comes."""
 

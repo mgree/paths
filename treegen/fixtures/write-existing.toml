@@ -1,4 +1,5 @@
 hazard = "Symlink escape"
+threat = "benign"
 about = "Control: write truncates an ordinary file inside the root. A strategy that refuses every write fails here."
 
 [root]

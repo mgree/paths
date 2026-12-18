@@ -1,4 +1,5 @@
 hazard = "Dangling symlinks"
+threat = "benign"
 about = """Control: creating a file is ordinary. A strategy that requires the last component to \
 exist (as realpath does) cannot create anything."""
 

@@ -1,4 +1,5 @@
 hazard = "Missing tail"
+threat = "benign"
 about = """Logical resolution of .. changes what a path means: the kernel needs missing to \
 exist before .. can leave it, so missing/../x names nothing, while the logical strategy \
 opens x."""

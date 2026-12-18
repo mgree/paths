@@ -1,4 +1,5 @@
 hazard = "Case and Unicode folding"
+threat = "benign"
 about = """Control: the filesystem decides whether two names match. A casefold directory also \
 folds normalization, so the NFD spelling of e-acute (e plus a combining accent) names \
 the file stored as NFC (one code point)."""

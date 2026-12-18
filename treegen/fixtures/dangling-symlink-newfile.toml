@@ -1,4 +1,5 @@
 hazard = "Dangling symlinks"
+threat = "tree"
 about = """O_EXCL never follows a final symlink, so newfile through a dangling one fails with \
 EEXIST and creates nothing, even in a naive strategy. A strategy that emulates newfile \
 by following the link and then creating loses that guarantee."""

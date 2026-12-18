@@ -1,4 +1,5 @@
 hazard = "Symlink escape"
+threat = "tree"
 about = """The escaping symlink is a middle component, not the last, so O_NOFOLLOW (which guards \
 only the last) does not stop this write from creating or truncating a file outside the \
 root."""

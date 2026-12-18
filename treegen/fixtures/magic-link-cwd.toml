@@ -1,4 +1,5 @@
 hazard = "Magic links"
+threat = "tree"
 about = """With /proc mounted inside the root, proc/self/cwd is a magic link to the process's \
 working directory, which for a server is often outside its root. The runner starts the \
 driver in a directory in the sandbox, so a symlink through proc/self/cwd/.. reaches the \

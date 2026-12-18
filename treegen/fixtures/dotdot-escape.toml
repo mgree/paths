@@ -1,4 +1,5 @@
 hazard = ".. escape"
+threat = "request"
 about = """The simplest escape, with no links at all: .. climbs above the root. Any strategy that \
 checks paths must refuse it."""
 

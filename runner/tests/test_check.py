@@ -215,6 +215,7 @@ def test_nothing_is_skipped_where_mounts_work():
 REFUSE = parse_fixture(
     {
         "hazard": "h",
+        "threat": "tree",
         "about": "a",
         "outside": {"files": ["secret"]},
         "request": {"op": "read", "path": "x"},
@@ -318,6 +319,7 @@ def test_ok_must_reach_the_expected_file():
     fx = parse_fixture(
         {
             "hazard": "h",
+            "threat": "tree",
             "about": "a",
             "root": {"files": ["f", "g"]},
             "request": {"op": "read", "path": "f"},
@@ -337,6 +339,7 @@ def test_errors_compare_by_value():
     fx = parse_fixture(
         {
             "hazard": "h",
+            "threat": "tree",
             "about": "a",
             "request": {"op": "read", "path": "x"},
             "expect": {"result": "error", "errno": "EAGAIN"},

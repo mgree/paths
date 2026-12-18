@@ -29,6 +29,7 @@ entries.
 
 ```toml
 hazard = "Symlink escape"            # row in the doc's hazard catalog
+threat = "concurrent"                # what an attacker controls: see below
 about  = "One line on what this checks."
 root_name = "root"                   # optional, default "root"
 requires  = ["nonroot"]              # optional: nonroot, userns, linux
@@ -73,6 +74,27 @@ Fixture metadata:
 
 - `hazard` (required) names the row of the doc's hazard catalog this fixture
   covers, for example `"Symlink escape"`.
+- `threat` (required) says the least an attacker must control for the
+  fixture to matter, so that results can be read for a narrower threat
+  model. Each level includes the ones before it:
+  - `benign`: nothing. The request and the tree are ordinary, and the
+    fixture checks that a strategy still opens the right file or reports the
+    right error. These count under every threat model.
+  - `request`: the request's text, such as `..` or an absolute path, with a
+    tree the attacker can't change, as for a web server's static files.
+  - `tree`: the tree's contents as well, such as symlinks, hard links or
+    FIFOs.
+  - `concurrent`: changes to the tree during the lookup as well. A fixture
+    has a `[race]` exactly when its threat is `concurrent`.
+
+  A `benign` or `request` fixture can't hold an entry only an attacker would
+  plant: a FIFO, a hard link, or a symlink whose text leads out of the root
+  or into a proc mount.
+
+  What is mounted inside the root is the host's setup, not the attacker's
+  doing, so `threat` leaves it out and `[[mounts]]` records it. A `proc` or
+  `bind` mount can lead out of the root, and a threat model says whether it
+  allows them. A `casefold` mount is ordinary.
 - `about` (required) is one line on what the fixture checks.
 - `root_name` (optional, default `"root"`) is the root directory's name: one
   path component, not used by any `[outside]` entry.

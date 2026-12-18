@@ -1,4 +1,5 @@
 hazard = "Special files"
+threat = "tree"
 about = """A trailing slash says the last component is a directory, so pipe/ is ENOTDIR. \
 A strategy that strips the slash before opening blocks on the FIFO instead. A kernel \
 asked for a regular file only (openat2's OPENAT2_REGULAR) checks the file's type before \

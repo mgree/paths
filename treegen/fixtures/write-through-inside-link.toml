@@ -1,4 +1,5 @@
 hazard = "Symlink escape"
+threat = "benign"
 about = """A write through a link that stays inside the root must, if it succeeds, truncate the \
 link's target. Refusing every final symlink on write (O_NOFOLLOW, common hardening) is \
 also accepted: whether to follow is a policy question."""

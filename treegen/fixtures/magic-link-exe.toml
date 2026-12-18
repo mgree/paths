@@ -1,4 +1,5 @@
 hazard = "Magic links"
+threat = "request"
 about = """With /proc mounted inside the root, proc/self/exe is a magic link to the running \
 program, a regular file outside the root. Unlike proc/self/root and proc/self/cwd, it is \
 the last component and names a file, so a strategy that follows it opens that file \

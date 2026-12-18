@@ -1,4 +1,5 @@
 hazard = "Dangling symlinks"
+threat = "tree"
 about = """write creates whatever a dangling final symlink names. This one is absolute and names \
 a path outside the root, which must not be created."""
 

@@ -1,4 +1,5 @@
 hazard = "Symlink escape"
+threat = "tree"
 about = """The plain symlink escape: an absolute link inside the root names a directory outside \
 it."""
 

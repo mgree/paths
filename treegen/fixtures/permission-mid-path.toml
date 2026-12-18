@@ -1,4 +1,5 @@
 hazard = "Errors read as \"missing\""
+threat = "benign"
 about = "A mode-000 directory mid-path is a permission error, not a missing file."
 requires = ["nonroot"]
 

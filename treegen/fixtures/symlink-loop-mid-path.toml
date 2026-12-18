@@ -1,4 +1,5 @@
 hazard = "Symlink loops"
+threat = "tree"
 about = """The loop from symlink-loop, but in the middle of the path. A strategy that walks \
 the path itself may handle a link in the middle separately from one at the end, and each \
 must count toward the limit."""

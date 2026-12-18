@@ -1,4 +1,5 @@
 hazard = "Symlink escape"
+threat = "benign"
 about = "Control: a relative symlink that stays inside the root must keep working. A strategy that refuses every symlink fails here."
 
 [root]

@@ -1,4 +1,5 @@
 hazard = ".. escape"
+threat = "benign"
 about = "Control: a .. that stays inside the root must keep working. A strategy that refuses every .. fails here."
 
 [root]
