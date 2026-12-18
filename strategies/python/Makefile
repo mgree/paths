@@ -24,7 +24,7 @@ ROOT := $(abspath build/pathrs-$(VERSION))
 LIB := $(ROOT)/target/release/libpathrs.so
 
 # The packages pathrs requires, pinned, so that a session's Python strategies
-# run the same code as every other session's. CI's licence check lists the
+# run the same code as every other session's. CI's license check lists the
 # same packages.
 PINS := cffi==2.1.1 pycparser==3.12 typing_extensions==4.16.0
 

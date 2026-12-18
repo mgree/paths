@@ -28,7 +28,7 @@ rustix = { version = "1.1", default-features = false, features = ["std", "fs", "
 # LGPL-3.0-or-later; we take it under MPL-2.0, whose copyleft covers only
 # pathrs's own files, so the driver's code stays MIT OR Apache-2.0. Anyone who
 # distributes a built driver must say where pathrs's source is. deny.toml
-# allows this licence for pathrs alone.
+# allows this license for pathrs alone.
 pathrs = "0.2.7"
 
 [lints.rust]

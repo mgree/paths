@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
 # cargo-deny's checks on the Rust driver's dependencies, run in CI. A new
-# dependency whose licence isn't listed here fails CI, so adding one is a
+# dependency whose license isn't listed here fails CI, so adding one is a
 # decision someone makes, not something that slips in.
 
 [graph]
@@ -10,7 +10,7 @@
 targets = ["x86_64-unknown-linux-gnu"]
 
 [licenses]
-# Permissive licences only. unicode-ident needs Unicode-3.0 as well as MIT or
+# Permissive licenses only. unicode-ident needs Unicode-3.0 as well as MIT or
 # Apache-2.0.
 allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
 exceptions = [

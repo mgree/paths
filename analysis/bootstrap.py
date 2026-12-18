@@ -119,7 +119,13 @@ def setup(records: list[dict]) -> dict:
 def differences(sessions: list[list[dict]], names: list[str]) -> list[str]:
     """Return a line for each part of setup that isn't the same in every
     session, naming each value and the sessions that had it."""
-    setups = [setup(records) for records in sessions]
+    return fields_that_differ([setup(records) for records in sessions], names)
+
+
+def fields_that_differ(setups: list[dict], names: list[str]) -> list[str]:
+    """Return a line for each field that isn't the same in every setup,
+    naming each value and the setups that had it. A field missing from a
+    setup counts as null there."""
     found = []
     for field in dict.fromkeys(k for s in setups for k in s):
         by_value: dict[str, list[str]] = defaultdict(list)

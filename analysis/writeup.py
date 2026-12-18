@@ -1,0 +1,402 @@
+"""This module builds every number and table the write-up quotes from the
+stored sessions in results/sessions, so that the README, the blog post and
+the paper all quote the same numbers, and none is typed by hand.
+
+Before it builds anything, it checks that the stored files tell one story:
+
+- Every benchmark session qualifies (harness.qualify), and all of them ran
+  the same drivers on the same machine, set up the same way, as
+  analysis.bootstrap requires of sessions it combines. Sessions that timed
+  different cells, because they ran different sweeps, are grouped apart,
+  but must still match in everything else.
+- Every correctness check ran the same driver binaries on the same kernel,
+  and wherever two checks judged the same strategy on the same fixture,
+  they gave the same verdict. A check from before a fixture was added
+  simply lacks it.
+- Every benchmark session's own correctness check is among them.
+- Every fixture a check judged still exists.
+
+If any of these fails, it says what differs and where, and builds nothing.
+
+It writes to build/writeup:
+
+- numbers.json: every number, under a name such as
+  ratio/depth+working-set/c/walk-beneath/tmpfs/depth-16-half-l3, with the
+  text to print for it. A ratio's name starts with the sweeps its sessions
+  ran, since two sets of sessions that time the same cell time it in
+  different trees.
+- numbers.tex: the same, for the paper: \\pn{<name>} prints a number's text.
+- headline.md: the README's table.
+- SOURCES: every file it read, with its sha256.
+
+With --readme, it also replaces the text between <!-- writeup:headline -->
+and <!-- /writeup:headline --> in README.md with headline.md. With --check,
+it changes nothing and exits with an error if README.md's table is out of
+date.
+
+    python -m analysis.writeup [--readme | --check] [--out DIR]
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+
+from analysis import bootstrap
+from analysis.bootstrap import BASELINES, SESSIONS
+from common.text import plural
+from harness.qualify import cell_name, problems
+from protocol.client import REPO
+from runner.records import Verdict
+from treegen.spec import Fixture, Op, Threat, all_fixtures
+
+OUT = REPO / "build" / "writeup"
+README = REPO / "README.md"
+
+# The sessions, cell and filesystem the headline table reports. Sessions are
+# named by the sweeps they ran, joined with +.
+HEADLINE_SWEEPS = "depth+working-set"
+HEADLINE_CELL = "depth 16, half-L3"
+HEADLINE_TARGET = "tmpfs"
+# Draws and seed for the bootstrap, so that the numbers come out the same on
+# every build. The published intervals are the t intervals, which need no
+# draws; the bootstrap's are kept in numbers.json beside them.
+DRAWS = 2_000
+SEED = 0
+# Mounts inside the root that can lead out of it. Fixtures with one are left
+# out of every threat model here, since they describe how the host is set up,
+# not what an attacker does.
+LEAKY_MOUNTS = ("proc", "bind")
+
+
+@dataclass(frozen=True)
+class Model:
+    """A threat model: what an attacker controls, and which operations the
+    program makes. A fixture counts under it if its threat and its operation
+    are among these."""
+
+    title: str
+    threats: tuple[Threat, ...]
+    ops: tuple[Op, ...]
+
+
+MODELS = {
+    "static": Model("Hostile request, reads", ("benign", "request"), ("read",)),
+    "tree": Model("Hostile tree", ("benign", "request", "tree"), ("read", "newfile", "write")),
+    "all": Model(
+        "Hostile tree, changed during lookup",
+        ("benign", "request", "tree", "concurrent"),
+        ("read", "newfile", "write"),
+    ),
+}
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+# --- checks -------------------------------------------------------------------
+
+
+def bench_differences(sessions: list[list[dict]], names: list[str]) -> list[str]:
+    """Return a line for each part of the benchmark sessions' setup, other
+    than their cells, that isn't the same in all of them."""
+    setups = [{k: v for k, v in bootstrap.setup(r).items() if k != "cells"} for r in sessions]
+    return bootstrap.fields_that_differ(setups, names)
+
+
+def check_differences(headers: list[dict], names: list[str]) -> list[str]:
+    """Return a line for each driver binary or kernel that isn't the same in
+    every check."""
+    setups = [
+        {"kernel": h["kernel"]} | {f"{d} driver": v["sha256"] for d, v in h["drivers"].items()}
+        for h in headers
+    ]
+    return bootstrap.fields_that_differ(setups, names)
+
+
+VerdictKey = tuple[str, str, str, str]  # driver, strategy, fixture, root shape
+
+
+def verdicts(checks: list[list[dict]], names: list[str]) -> tuple[dict[VerdictKey, str], list[str]]:
+    """Return every verdict the checks give, by driver, strategy, fixture and
+    root shape, and a line for each one that two checks disagree on."""
+    seen: dict[VerdictKey, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+    for name, records in zip(names, checks, strict=True):
+        for r in records[1:]:
+            key = (r["driver"], r["strategy"], r["fixture"], r["root_shape"])
+            seen[key][r["verdict"]].append(name)
+    out, found = {}, []
+    for key, by_verdict in seen.items():
+        if len(by_verdict) > 1:
+            found.append(
+                f"{'/'.join(key)}: "
+                + "; ".join(f"{v} in {', '.join(ns)}" for v, ns in by_verdict.items())
+            )
+        out[key] = next(iter(by_verdict))
+    return out, found
+
+
+# --- numbers -------------------------------------------------------------------
+
+
+def slug(text: str) -> str:
+    """Return text as a name part: lowercase, .. spelled dotdots, and runs of
+    anything but letters and digits turned into one hyphen."""
+    return re.sub(r"[^a-z0-9]+", "-", text.lower().replace("..", "dotdots")).strip("-")
+
+
+def sweeps(session: list[dict]) -> str:
+    """Return the name of the sweeps a session ran: their names, joined with +."""
+    return "+".join(session[0]["sweeps"])
+
+
+def ratio_numbers(rows: list[dict], ran: str) -> dict[str, dict]:
+    """Return, for each bootstrap row from sessions that ran the sweeps ran,
+    its ratio and the ends of its 95% t interval, named
+    ratio/<ran>/<driver>/<strategy>/<target>/<cell>, and the bootstrap's own
+    interval beside them."""
+    out = {}
+    for r in rows:
+        name = f"ratio/{ran}/{r['driver']}/{r['strategy']}/{r['target']}/{slug(r['cell'])}"
+        out[name] = {"value": r["ratio"], "text": f"{r['ratio']:.2f}"}
+        out[name + "/low"] = {"value": r["t_low"], "text": f"{r['t_low']:.2f}"}
+        out[name + "/high"] = {"value": r["t_high"], "text": f"{r['t_high']:.2f}"}
+        out[name + "/boot-low"] = {"value": r["low"], "text": f"{r['low']:.2f}"}
+        out[name + "/boot-high"] = {"value": r["high"], "text": f"{r['high']:.2f}"}
+        out[name + "/sessions"] = {"value": r["sessions"], "text": str(r["sessions"])}
+    return out
+
+
+def counts(found: dict[VerdictKey, str], fixtures: list[Fixture], model: Model) -> dict:
+    """Return, for each driver's strategy, how many of the fixtures that count
+    under model it passed, how many it was judged on, how many it escaped
+    the root on, and how many it opened the wrong file inside the root on,
+    all on the plain root. A skipped fixture isn't counted."""
+    counted = {
+        f.name
+        for f in fixtures
+        if f.threat in model.threats
+        and f.request.op in model.ops
+        and not any(m.type in LEAKY_MOUNTS for m in f.mounts)
+    }
+    out: dict[tuple[str, str], dict[str, int]] = defaultdict(
+        lambda: {"passed": 0, "judged": 0, "escaped": 0, "wrong_file": 0}
+    )
+    for (driver, strategy, fixture, shape), v in found.items():
+        verdict = Verdict(v)
+        if shape != "plain" or fixture not in counted or verdict is Verdict.SKIPPED:
+            continue
+        c = out[driver, strategy]
+        c["judged"] += 1
+        c["passed"] += verdict is Verdict.PASSED
+        c["escaped"] += verdict is Verdict.ESCAPED
+        c["wrong_file"] += verdict is Verdict.WRONG_FILE
+    return dict(out)
+
+
+def correctness_numbers(found: dict[VerdictKey, str], fixtures: list[Fixture]) -> dict[str, dict]:
+    out = {}
+    for m, model in MODELS.items():
+        for (driver, strategy), c in counts(found, fixtures, model).items():
+            for k, v in c.items():
+                out[f"correct/{m}/{driver}/{strategy}/{k}"] = {"value": v, "text": str(v)}
+    return out
+
+
+def tex(numbers: dict[str, dict]) -> str:
+    """Return numbers as LaTeX: \\pn{<name>} prints a number's text."""
+    lines = [
+        "% Written by analysis.writeup; don't edit.",
+        "\\providecommand{\\pn}[1]{\\ifcsname pn@#1\\endcsname\\csname pn@#1\\endcsname"
+        "\\else\\textbf{??#1??}\\fi}",
+    ]
+    lines += [
+        f"\\expandafter\\def\\csname pn@{k}\\endcsname{{{v['text']}}}" for k, v in numbers.items()
+    ]
+    return "\n".join(lines) + "\n"
+
+
+# --- the headline table --------------------------------------------------------
+
+
+def headline(
+    numbers: dict[str, dict], drivers: list[dict], timed: list[Path], checked: list[Path]
+) -> str:
+    """Return the README's table: each driver's strategies, with each one's
+    time per call as a multiple of its language's join in the headline cell,
+    and its correctness under each threat model. The -in-root strategies are
+    left out: they re-anchor an escape at the root instead of refusing it,
+    a choice of policy. Under the table is a legend that records how the
+    table was made and what its marks mean, and nothing more: the README's
+    own text explains it."""
+    cell = slug(HEADLINE_CELL)
+    n = numbers
+    head = ["Language", "Strategy", "Time vs join"] + [m.title for m in MODELS.values()]
+    out = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    for d in drivers:
+        name = d["name"]
+        if name not in BASELINES:
+            continue
+        for strategy in d["strategies"]:
+            if strategy.endswith("-in-root"):
+                continue
+            key = f"ratio/{HEADLINE_SWEEPS}/{name}/{strategy}/{HEADLINE_TARGET}/{cell}"
+            if strategy == BASELINES[name]:
+                time = "×1"
+            elif key in n:
+                time = f"×{n[key]['text']} ({n[key + '/low']['text']}–{n[key + '/high']['text']})"
+            else:
+                time = "fails"
+            row = [name, f"`{strategy}`", time]
+            for m in MODELS:
+                c = f"correct/{m}/{name}/{strategy}"
+                passed, judged, escaped = (
+                    numbers[f"{c}/{k}"]["value"] for k in ("passed", "judged", "escaped")
+                )
+                mark = "💥" if escaped else "✅" if passed == judged else "⚠️"
+                row.append(
+                    f"{mark} {passed}/{judged}"
+                    + (f", {plural(escaped, 'escape')}" if escaped else "")
+                )
+            out.append("| " + " | ".join(row) + " |")
+    stamps = ", ".join(f.stem.removeprefix("bench-") for f in timed)
+    out += [
+        "",
+        f"- Time: per call, at {HEADLINE_CELL} on {HEADLINE_TARGET}, with a 95% t interval over"
+        f" the sessions that ran {HEADLINE_SWEEPS}.",
+        f"- Correctness: fixtures passed / fixtures judged under each column's threat model,"
+        f" without fixtures that mount {' or '.join(LEAKY_MOUNTS)} inside the root.",
+        "- ✅ all passed; ⚠️ some failed, none escaped; 💥 some escaped the root.",
+        f"- Sources, in results/sessions: {len(timed)} sessions ({stamps}) and all"
+        f" {len(checked)} correctness checks.",
+    ]
+    return "\n".join(out) + "\n"
+
+
+def splice(text: str, name: str, body: str) -> str:
+    """Return text with what lies between its writeup markers for name
+    replaced by body. Raise ValueError if the markers aren't there once each,
+    in order."""
+    start, end = f"<!-- writeup:{name} -->\n", f"<!-- /writeup:{name} -->"
+    if text.count(start) != 1 or text.count(end) != 1 or text.index(start) > text.index(end):
+        raise ValueError(f"expected one {start.strip()} before one {end}")
+    before, rest = text.split(start)
+    after = rest.split(end)[1]
+    return before + start + body + end + after
+
+
+# --- main ----------------------------------------------------------------------
+
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def disagreements(
+    benches: dict[str, list[dict]],
+    checks: dict[str, list[dict]],
+    stored: set[str],
+    fixtures: set[str],
+) -> tuple[dict[VerdictKey, str], list[str]]:
+    """Return every verdict the checks give, and a line for each way the
+    files disagree with each other. Benchmark sessions and checks are keyed
+    by file name; stored holds the sha256 of every stored check, and
+    fixtures the name of every fixture that exists."""
+    found = bench_differences(list(benches.values()), list(benches))
+    found += check_differences([c[0] for c in checks.values()], list(checks))
+    judged, disagree = verdicts(list(checks.values()), list(checks))
+    found += disagree
+    for name, records in benches.items():
+        if records[0]["correctness"]["sha256"] not in stored:
+            found.append(f"{name}: its correctness check isn't in {SESSIONS}")
+    gone = sorted({k[2] for k in judged} - fixtures)
+    if gone:
+        found.append(f"checks judge fixtures that no longer exist: {', '.join(gone)}")
+    sessions = list(benches.values())
+    headline_sessions = [r for r in sessions if sweeps(r) == HEADLINE_SWEEPS]
+    if not any(HEADLINE_CELL in {cell_name(c) for c in r[0]["cells"]} for r in headline_sessions):
+        found.append(f"no session that ran {HEADLINE_SWEEPS} timed {HEADLINE_CELL}")
+    groups = bootstrap.by_cells(sessions)
+    for group in groups:
+        ran = {sweeps(sessions[i]) for i in group}
+        if len(ran) > 1:
+            found.append(f"sessions that timed the same cells name their sweeps {sorted(ran)}")
+    if len({sweeps(sessions[g[0]]) for g in groups}) < len(groups):
+        found.append("sessions that timed different cells give their sweeps the same names")
+    return judged, found
+
+
+def gather() -> tuple[dict[str, dict], list[dict], list[Path], list[Path], list[Path]]:
+    """Check the stored files, and return the numbers, the drivers the
+    benchmark sessions ran, the files read, the sessions the headline table's
+    times come from, and the correctness checks. Stop the program, saying why,
+    if the files don't tell one story."""
+    bench_files = sorted(SESSIONS.glob("bench-*.jsonl"))
+    check_files = sorted(SESSIONS.glob("check-*.jsonl"))
+    if not bench_files or not check_files:
+        raise SystemExit(f"{SESSIONS} needs benchmark sessions and correctness checks")
+    benches = [read_jsonl(f) for f in bench_files]
+    checks = [read_jsonl(f) for f in check_files]
+    found = []
+    for f, records in zip(bench_files, benches, strict=True):
+        found += [f"{f.name}: {why}" for why in problems(records)]
+    fixtures = all_fixtures()
+    judged, disagree = disagreements(
+        {f.name: r for f, r in zip(bench_files, benches, strict=True)},
+        {f.name: r for f, r in zip(check_files, checks, strict=True)},
+        {sha256(f) for f in check_files},
+        {f.name for f in fixtures},
+    )
+    found += disagree
+    if found:
+        raise SystemExit("The stored sessions don't agree:\n" + "\n".join(f"  {w}" for w in found))
+
+    numbers: dict[str, dict] = {}
+    for group in bootstrap.by_cells(benches):
+        ran = sweeps(benches[group[0]])
+        rows, _ = bootstrap.intervals([benches[i] for i in group], DRAWS, 0.05, SEED)
+        numbers |= ratio_numbers(rows, ran)
+        numbers[f"sessions/{ran}"] = {"value": len(group), "text": str(len(group))}
+    numbers |= correctness_numbers(judged, fixtures)
+    timed = [f for f, r in zip(bench_files, benches, strict=True) if sweeps(r) == HEADLINE_SWEEPS]
+    return numbers, benches[-1][0]["drivers"], bench_files + check_files, timed, check_files
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(description="Build the write-up's numbers and tables.")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--readme", action="store_true", help="also update README.md's table")
+    mode.add_argument("--check", action="store_true", help="fail if README.md's table is stale")
+    p.add_argument("--out", type=Path, default=OUT, help=f"where to write them (default {OUT})")
+    args = p.parse_args(argv)
+    numbers, drivers, files, timed, checked = gather()
+    table = headline(numbers, drivers, timed, checked)
+    if args.check or args.readme:
+        text = README.read_text()
+        updated = splice(text, "headline", table)
+        if args.check:
+            if updated != text:
+                raise SystemExit(
+                    "README.md's table is out of date: run python -m analysis.writeup --readme"
+                )
+            return
+        README.write_text(updated)
+    args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "numbers.json").write_text(json.dumps(numbers, indent=1, sort_keys=True) + "\n")
+    (args.out / "numbers.tex").write_text(tex(numbers))
+    (args.out / "headline.md").write_text(table)
+    (args.out / "SOURCES").write_text(
+        "".join(f"{sha256(f)}  {f.relative_to(REPO)}\n" for f in files)
+    )
+    print(f"wrote {len(numbers)} numbers and the headline table to {args.out}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

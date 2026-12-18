@@ -50,7 +50,7 @@ jobs:
       - name: Lint the Rust driver
         run: cargo clippy --locked --release --manifest-path strategies/rust/Cargo.toml -- -D warnings
 
-      # Licences against deny.toml's allowlist, RustSec advisories, and where
+      # Licenses against deny.toml's allowlist, RustSec advisories, and where
       # crates come from. A new advisory against a dependency fails this step
       # without any change here.
       - name: Check the Rust driver's dependencies
@@ -70,25 +70,25 @@ jobs:
       - name: Lint the Go driver
         run: go tool -C strategies/go staticcheck ./...
 
-      # Licences of the packages the Go driver compiles in, against an
+      # Licenses of the packages the Go driver compiles in, against an
       # allowlist. filepath-securejoin is skipped because its pathrs-lite
       # package is MPL-2.0, which we accept for that module alone; its
       # SecureJoin is BSD-3-Clause. go.mod pins go-licenses with a tool
       # directive.
-      - name: Check the Go driver's licences
+      - name: Check the Go driver's licenses
         run: >
           go tool -C strategies/go go-licenses check .
           --allowed_licenses=MIT,Apache-2.0,BSD-2-Clause,BSD-3-Clause
           --ignore github.com/cyphar/filepath-securejoin
 
-      # Licences of the packages the Python driver needs beyond the standard
+      # Licenses of the packages the Python driver needs beyond the standard
       # library: pathrs, libpathrs's bindings, and the packages it requires,
       # as pip show pathrs lists them, and theirs. pip-licenses doesn't follow
       # requirements itself, so a new one must be added here. pathrs is
       # skipped because it is MPL-2.0, which we accept for it alone. The rest of
       # the venv, the tools and libraries for testing and analysis, isn't
       # checked: none of it is part of a driver.
-      - name: Check the Python driver's licences
+      - name: Check the Python driver's licenses
         run: >
           .venv/bin/pip-licenses
           --packages pathrs cffi pycparser typing_extensions
@@ -97,6 +97,11 @@ jobs:
 
       - name: Tests
         run: .venv/bin/pytest -v
+
+      # The README's table is built from the stored sessions and fixtures, so
+      # a change to either must come with the table it gives.
+      - name: README's table is up to date
+        run: .venv/bin/python -m analysis.writeup --check
 
       # Counting needs no quiet machine, unlike timing, so CI runs the counts
       # for every driver on a short sweep; the run exits 1 if any count fails.
