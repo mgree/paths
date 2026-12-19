@@ -6,8 +6,26 @@ freshly drawn names, and every directory at the last level holds one target
 file. At the levels the shape names, every directory also has a symlink to it
 beside it. A request leads from the tree's root to one target file, and may
 pass through some of those symlinks, or step into other directories and back
-out with "..". See FOREST.md for how these trees serve the benchmark's
-sweeps.
+out with "..".
+
+A session builds one tree for each depth and name length its cells need,
+from its seed, sized for the largest working set any of those cells asks
+for. A cell's working set is the set of distinct entries its requests
+touch: every directory on every request's path, the target files, and the
+links and detours its route takes. The working-set levels are sized from the
+pinned CPU's caches, at about 256 bytes an entry (harness/trees.py), and each
+level takes target files at random, from the seed, until its requests touch
+that many entries. Entries no request touches stay out of the CPU's caches,
+so cells that share a tree differ only in their requests.
+
+The tree branches near its root, FANOUT ways at each branching level, so its
+upper directories are shared by many paths, as in a real tree. Names are
+drawn with the surveyed lengths of the Linux source (treegen/data), or all
+of one length, such as the 200-byte names that take a path past PATH_MAX.
+The sweeps of symlinks and ".." add a link beside each directory at the
+levels they need; a ".." step goes into a directory beside the one on the
+path and back out (e/../d), or into the one on the path itself (d/../d)
+where the tree doesn't branch.
 """
 
 from __future__ import annotations
@@ -21,7 +39,8 @@ from dataclasses import dataclass
 from .names import NameGen
 from .spec import Entry, SpecError, Tree
 
-# The character mix FOREST.md gives for generated names: about 10% non-ASCII.
+# The weights of each class of character in generated names, about 10% of
+# them non-ASCII, so that strategies meet multi-byte names. punct is ._-.
 DEFAULT_CHARS = {
     "lower": 60.0,
     "upper": 10.0,

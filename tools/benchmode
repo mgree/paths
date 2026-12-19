@@ -51,14 +51,16 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PYTHON=${PYTHON:-$REPO/.venv/bin/python}
 SELF=$REPO/tools/benchmode
 DRY_RUN=0
-# The speed to fix the set-aside CPUs at, in kHz. harness/system.py has the same
-# value, and harness.bench stops if the CPU isn't at it.
-BENCH_KHZ=2600000
+# The speed to fix the set-aside CPUs at, in kHz, from harness/BENCH_KHZ, which
+# harness/system.py reads too; harness.bench stops if the CPU isn't at it.
+BENCH_KHZ=$(<"$REPO/harness/BENCH_KHZ")
 
 die() {
     echo "$NAME: $*" >&2
     exit 1
 }
+
+[[ $BENCH_KHZ =~ ^[0-9]+$ ]] || die "harness/BENCH_KHZ should hold a speed in kHz, not '$BENCH_KHZ'"
 
 warn() {
     echo "$NAME: warning: $*" >&2

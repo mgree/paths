@@ -21,13 +21,14 @@ from pathlib import Path
 
 CGROUP_NAME = "paths-bench"
 
-# The speed every session's CPU must run at. tools/benchmode, which has the same
-# value, fixes the CPUs at it. With turbo off, a CPU would otherwise run at the
-# base frequency its firmware guarantees, and the firmware on the laptop this
-# study runs on moves that between 3.2 and 2.6 GHz as the machine cools and
-# heats up. Strategies' ratios to each other may depend on the speed, so
-# sessions are only comparable at one. Another machine needs another value.
-BENCH_KHZ = 2_600_000
+# The speed every session's CPU must run at, in kHz, kept in harness/BENCH_KHZ,
+# which tools/benchmode reads too, to fix the CPUs at it. With turbo off, a CPU
+# would otherwise run at the base frequency its firmware guarantees, and the
+# firmware on the laptop this study runs on moves that between 3.2 and 2.6 GHz
+# as the machine cools and heats up. Strategies' ratios to each other may
+# depend on the speed, so sessions are only comparable at one. Another machine
+# needs another value.
+BENCH_KHZ = int(Path(__file__).with_name("BENCH_KHZ").read_text())
 
 # The fields of pyperf's metadata that describe the machine a benchmark ran on.
 # cpu_affinity appears only when this process may not use every CPU.

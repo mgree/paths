@@ -102,6 +102,11 @@ jobs:
       # a change to either must come with the table it gives.
       - name: README's table is up to date
         run: .venv/bin/python -m analysis.writeup --check
+      # The README's figures are PNGs drawn from the stored sessions. Their
+      # specs, not the pictures, are compared, since how a picture is drawn
+      # depends on the fonts a machine has.
+      - name: README's figures are up to date
+        run: .venv/bin/python -m analysis.figures --check
 
       # Counting needs no quiet machine, unlike timing, so CI runs the counts
       # for every driver on a short sweep; the run exits 1 if any count fails.

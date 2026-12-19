@@ -12,8 +12,9 @@ and the slowest call beside it. Every figure shows both filesystems together,
 told apart by shape (or, in the CDF, by dashes), since they behave the same.
 
 The main figures show one strategy of each family: the -beneath strategy of
-each pair that differs only in semantics. The supplementary figure in-root
-shows that each -in-root strategy costs what its -beneath twin does.
+each pair that differs only in semantics. The supplementary figure
+in-root-vs-beneath shows that each -in-root strategy costs what its -beneath
+twin does.
 
 The figure syscalls plots every driver's strategies' median time per call
 against the system calls they make per call, counted by harness.syscalls,
@@ -35,7 +36,15 @@ session and one driver, named with --driver.
 With no session named, the module draws the newest one in results/sessions
 with the depth sweep.
 
+The README shows some of the figures as PNGs kept in figures/, with the
+sha256 of each one's spec in figures/SPECS. With --readme, the module also
+writes those there. With --check, it writes nothing, and exits with an error
+if a spec the stored sessions give now has another hash. It compares specs,
+not pictures, since how a picture is drawn depends on the fonts a machine
+has.
+
     python -m analysis.figures [results/sessions/bench-<time>.jsonl] [--syscalls FILE] [--out DIR]
+    python -m analysis.figures --readme | --check
 """
 
 from __future__ import annotations
@@ -65,6 +74,16 @@ from harness.qualify import bucket_width, cell_name, figures, geomean, merged, p
 from protocol.client import REPO
 
 OUT = REPO / "build" / "figures"
+# The figures the README shows, and where they are kept.
+README_FIGURES = (
+    "slowdowns",
+    "ratios-depth",
+    "past-path-max",
+    "syscalls",
+    "ratios-symlinks",
+    "in-root-vs-beneath",
+)
+KEPT = REPO / "figures"
 # Where to look for counts. Sessions come first, so that where both hold a
 # file of the same name, the figures name the copy kept with the sessions.
 COUNTS_DIRS = [SESSIONS, REPO / "results" / "raw"]
@@ -427,17 +446,28 @@ def _target_entries(size: float) -> list[tuple[Glyph, str]]:
 
 
 def headed(
-    title: str, legend: alt.LayerChart | alt.FacetChart, body: alt.LayerChart | alt.FacetChart
+    title: str,
+    legend: alt.LayerChart | alt.FacetChart,
+    body: alt.LayerChart | alt.FacetChart,
+    subtitle: str | None = None,
 ) -> alt.VConcatChart:
-    """Return body below title, with legend to the title's right. A Vega-Lite
-    title can't share its row with a chart, so the title is drawn as text, in
-    the size and weight of a chart's title."""
+    """Return body below title, and subtitle if there is one, with legend to
+    the title's right. A Vega-Lite title can't share its row with a chart, so
+    the title is drawn as text, in the size and weight of a chart's title, and
+    the subtitle in the size and color of a chart's subtitle."""
     heading = (
         alt.Chart(alt.Data(values=[{}]))
         .mark_text(align="left", baseline="middle", fontSize=13, fontWeight="bold", color=INK)
         .encode(x=alt.value(0), y=alt.value(9), text=alt.value(title))
         .properties(width=TITLE_CHAR_WIDTH * len(title), height=18)
     )
+    if subtitle is not None:
+        below = (
+            alt.Chart(alt.Data(values=[{}]))
+            .mark_text(align="left", baseline="middle", fontSize=11, color=SECONDARY_INK)
+            .encode(x=alt.value(0), y=alt.value(27), text=alt.value(subtitle))
+        )
+        heading = alt.layer(heading, below).properties(height=36)
     return alt.vconcat(alt.hconcat(heading, legend, spacing=40), body)
 
 
@@ -652,7 +682,7 @@ def slowdowns(data: list[dict]) -> alt.LayerChart | alt.FacetChart:
         width=SLOWDOWNS_WIDTH,
         height=SLOWDOWNS_HEIGHT,
         title=alt.Title(
-            "Slowdown against string-concat at every depth and on both filesystems",
+            "Slowdown against C's string-concat at every depth and on both filesystems",
             subtitle="dots: one depth on one filesystem, against string-concat's same call; "
             "ticks: geometric mean of a row's eight dots",
             anchor="start",
@@ -997,10 +1027,15 @@ def past_path_max(data: list[dict]) -> alt.VConcatChart:
         ],
         columns=3,
     )
-    return headed("Past PATH_MAX (paths of 5,024 bytes)", key, chart)
+    return headed(
+        "Performance past PATH_MAX (paths of 5,024 bytes)",
+        key,
+        chart,
+        subtitle="C strategies only. Walks are expensive but correct.",
+    )
 
 
-# --- in-root -------------------------------------------------------------------
+# --- in-root-vs-beneath --------------------------------------------------------
 
 IN_ROOT_SIZE = 420
 
@@ -1051,7 +1086,7 @@ def in_root(data: list[dict]) -> alt.LayerChart | alt.FacetChart:
         width=IN_ROOT_SIZE,
         height=IN_ROOT_SIZE,
         title=alt.Title(
-            "-in-root and -beneath strategies behave the same, quantile by quantile",
+            "C -in-root and -beneath strategies behave the same, quantile by quantile",
             subtitle="one dot per percentile, 1st to 99th, in every cell, on both filesystems",
         ),
     )
@@ -1506,8 +1541,7 @@ def time_against_calls(records: list[dict], counts: list[dict]) -> alt.LayerChar
     subtitle = [
         f"one point per depth, {CALLS_TARGET}, working set half the L3;"
         " strategies that make the same calls are drawn a few pixels apart",
-        "-in-root twins and openat2-walk are left out: below PATH_MAX they cost what"
-        " their -beneath twins and openat2 do",
+        "-in-root and openat2-walk are left out: below PATH_MAX they cost the same as -beneath and openat2",
     ]
     return alt.layer(*layers, lines, points, texts, *inset).properties(
         width=CALLS_WIDTH,
@@ -1590,6 +1624,8 @@ RATIOS_PANEL_WIDTH = 170
 RATIOS_HEIGHT = 300
 # The room to the right of each panel for its lines' labels, in pixels.
 RATIOS_LABEL_ROOM = 96
+# Room between rows of panels, for the lower row's titles.
+RATIOS_ROW_GAP = 30
 # Labels closer than this, in pixels, are moved apart.
 RATIOS_LABEL_GAP = 11
 RATIOS_POINT_SIZE = 28
@@ -1659,7 +1695,7 @@ def language_ratios(
     sweep_of: Callable[[list[dict]], Sweep],
     intervals: dict[bootstrap.Key, dict],
     sessions: int,
-) -> alt.HConcatChart:
+) -> alt.VConcatChart:
     """Return a panel for each language: each of its strategies' time per
     call, as a multiple of its own baseline's, at each level of a sweep,
     over sessions sessions, with intervals giving each ratio. A point marks
@@ -1758,18 +1794,22 @@ def language_ratios(
                 title=alt.Title(driver, subtitle=f"×1: {baseline}", anchor="start"),
             )
         )
+    # Two languages to a row, so the figure stays narrow enough to read where
+    # it is shrunk to fit a page, as GitHub does to a README's pictures.
+    rows = [
+        alt.hconcat(*panels[i : i + 2], spacing=RATIOS_LABEL_ROOM) for i in range(0, len(panels), 2)
+    ]
     return (
-        alt.hconcat(*panels, spacing=RATIOS_LABEL_ROOM)
+        alt.vconcat(*rows, spacing=RATIOS_ROW_GAP)
         .resolve_scale(y="shared")
         .properties(
             title=alt.Title(
                 f"Each strategy against its own language's join, by {name}",
                 subtitle=[
-                    f"{fixed}; time per call is the geometric mean of the calls;"
-                    " the line joins the mean of the two filesystems",
-                    f"each ratio is pooled over {plural(sessions, 'session')}",
-                    "-in-root twins and openat2-walk are left out: below PATH_MAX they cost"
-                    " what their -beneath twins and openat2 do",
+                    f"{fixed}; time per call is the geometric mean of the calls",
+                    "the line joins the mean of the two filesystems;"
+                    f" each ratio is pooled over {plural(sessions, 'session')}",
+                    "-in-root and openat2-walk are left out: below PATH_MAX they cost the same as -beneath and openat2",
                     *(
                         [
                             f"{', '.join(partial_strategies)} fail some levels' correctness"
@@ -1829,7 +1869,7 @@ def _group(rows: list[dict], keys: tuple[str, ...]) -> dict[tuple, list[dict]]:
 
 # The figures drawn from a benchmark session, in the order the preview shows
 # them: the headline results first, then the sweeps, then the supplementary
-# in-root check. The syscalls figure, drawn from counts, follows the depth
+# in-root-vs-beneath check. The syscalls figure, drawn from counts, follows the depth
 # sweep's figures.
 FIGURES = {
     "slowdowns": slowdowns,
@@ -1839,20 +1879,52 @@ FIGURES = {
     "working-set": working_set_dots,
     "working-set-scaling": working_set_scaling,
     "past-path-max": past_path_max,
-    "in-root": in_root,
+    "in-root-vs-beneath": in_root,
 }
 
 
-def write(chart: alt.TopLevelMixin, out: Path, name: str) -> None:
-    """Write chart as name.svg, name.png and name.vl.json in out."""
+def write(chart: alt.TopLevelMixin, out: Path, name: str) -> str:
+    """Write chart as name.svg, name.png and name.vl.json in out, and return
+    its spec."""
     spec = chart.to_json()
     (out / f"{name}.vl.json").write_text(spec)
     (out / f"{name}.svg").write_text(vlc.vegalite_to_svg(spec))
     (out / f"{name}.png").write_bytes(vlc.vegalite_to_png(spec, scale=2))
+    return spec
+
+
+def _rounded(value: Any) -> Any:
+    """Return value with every float in it rounded to 6 significant digits."""
+    if isinstance(value, float):
+        return float(f"{value:.6g}")
+    if isinstance(value, list):
+        return [_rounded(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _rounded(v) for k, v in value.items()}
+    return value
+
+
+def spec_hashes(specs: dict[str, str]) -> str:
+    """Return the sha256 of each README figure's spec, one line each, as
+    figures/SPECS keeps them. Floats are rounded first, since another
+    machine's maths library can differ from this one's in the last bit."""
+    lines = []
+    for name in README_FIGURES:
+        spec = json.dumps(_rounded(json.loads(specs[name])), sort_keys=True)
+        lines.append(f"{hashlib.sha256(spec.encode()).hexdigest()}  {name}\n")
+    return "".join(lines)
+
+
+def stale(specs: dict[str, str], kept: str) -> list[str]:
+    """Return the README figures whose spec has a hash other than the one
+    kept, a figures/SPECS file's text, gives it."""
+    now = spec_hashes(specs).splitlines()
+    before = set(kept.splitlines())
+    return [line.split()[1] for line in now if line not in before]
 
 
 def preview_page(session: str, names: list[str], sources: dict[str, str]) -> str:
-    """Return a page that shows every figure's PNG, in order, each under its
+    """Return a page that shows every figure's SVG, in order, each under its
     name, for looking at the figures together, below the files the figures
     come from."""
     sources_html = "\n".join(
@@ -1860,7 +1932,7 @@ def preview_page(session: str, names: list[str], sources: dict[str, str]) -> str
         for what, where in sources.items()
     )
     figures_html = "\n".join(
-        f'<section id="{n}"><h2><a href="#{n}">{n}</a></h2><img src="{n}.png" alt="{n}"></section>'
+        f'<section id="{n}"><h2><a href="#{n}">{n}</a></h2><img src="{n}.svg" alt="{n}"></section>'
         for n in names
     )
     contents = " · ".join(f'<a href="#{n}">{n}</a>' for n in names)
@@ -1904,7 +1976,16 @@ def main(argv: list[str] | None = None) -> None:
         " such as string-concat, so only C's draw for now",
     )
     p.add_argument("--out", type=Path, default=OUT, help=f"where to write them (default {OUT})")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--readme", action="store_true", help=f"also write the README's figures to {KEPT}"
+    )
+    mode.add_argument(
+        "--check", action="store_true", help=f"fail if the specs in {KEPT} are out of date"
+    )
     args = p.parse_args(argv)
+    if (args.readme or args.check) and (args.session or args.syscalls):
+        p.error("the README's figures come from the default session and counts")
     if args.session is None:
         # Session files are named by the time they started, so the last name
         # is the newest.
@@ -1990,20 +2071,47 @@ def main(argv: list[str] | None = None) -> None:
     width = max(len(what) for what in sources) + 1
     for what, where in sources.items():
         print(f"{what:>{width}}: {where}", file=sys.stderr)
-    args.out.mkdir(parents=True, exist_ok=True)
-    for name, draw in charts.items():
-        chart = (
-            draw()
-            .configure_view(stroke=None)
-            .configure_axis(
-                gridColor=GRID,
-                domainColor=RULE_INK,
-                labelColor=SECONDARY_INK,
-                titleColor=SECONDARY_INK,
-            )
+    # Every chart is drawn, in the same order, in every mode: Altair numbers
+    # the parameters in a spec as it draws them, so drawing only some would
+    # number them differently.
+    drawn = {
+        name: draw()
+        .configure_view(stroke=None)
+        # Every title starts at the figure's left edge, as headed's do.
+        .configure_title(anchor="start", frame="bounds")
+        .configure_axis(
+            gridColor=GRID,
+            domainColor=RULE_INK,
+            labelColor=SECONDARY_INK,
+            titleColor=SECONDARY_INK,
         )
-        write(chart, args.out, name)
+        for name, draw in charts.items()
+    }
+    if args.check:
+        missing = [n for n in README_FIGURES if n not in drawn]
+        if missing:
+            raise SystemExit(f"the stored sessions don't give {', '.join(missing)}")
+        # Altair also names views as it writes specs, so every spec is
+        # written, in order, as the other modes write them.
+        specs = {name: chart.to_json() for name, chart in drawn.items()}
+        hashes = KEPT / "SPECS"
+        out_of_date = stale(specs, hashes.read_text() if hashes.exists() else "")
+        if out_of_date:
+            raise SystemExit(
+                f"{', '.join(out_of_date)} in {KEPT} out of date:"
+                " run python -m analysis.figures --readme"
+            )
+        return
+    args.out.mkdir(parents=True, exist_ok=True)
+    specs = {}
+    for name, chart in drawn.items():
+        specs[name] = write(chart, args.out, name)
         print(args.out / f"{name}.svg")
+    if args.readme:
+        KEPT.mkdir(exist_ok=True)
+        for name in README_FIGURES:
+            (KEPT / f"{name}.png").write_bytes((args.out / f"{name}.png").read_bytes())
+        (KEPT / "SPECS").write_text(spec_hashes(specs))
     preview = args.out / "preview.html"
     preview.write_text(preview_page(args.session.name, list(charts), sources))
     print(preview)

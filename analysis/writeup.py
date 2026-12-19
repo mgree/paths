@@ -26,13 +26,15 @@ It writes to build/writeup:
   ran, since two sets of sessions that time the same cell time it in
   different trees.
 - numbers.tex: the same, for the paper: \\pn{<name>} prints a number's text.
-- headline.md: the README's table.
+- headline.md: the README's table of results.
+- hazards.md: the README's table of hazards, from the fixtures alone.
+- strategies.md: the README's table of each driver's strategies, by mechanism.
 - SOURCES: every file it read, with its sha256.
 
-With --readme, it also replaces the text between <!-- writeup:headline -->
-and <!-- /writeup:headline --> in README.md with headline.md. With --check,
-it changes nothing and exits with an error if README.md's table is out of
-date.
+With --readme, it also replaces the text between <!-- writeup:<name> -->
+and <!-- /writeup:<name> --> in README.md with <name>.md, for each table.
+With --check, it changes nothing and exits with an error if any of
+README.md's tables is out of date.
 
     python -m analysis.writeup [--readme | --check] [--out DIR]
 """
@@ -52,9 +54,10 @@ from analysis import bootstrap
 from analysis.bootstrap import BASELINES, SESSIONS
 from common.text import plural
 from harness.qualify import cell_name, problems
-from protocol.client import REPO
+from harness.trees import BYTES_PER_DENTRY, WorkingSet
+from protocol.client import MECHANISMS, REPO
 from runner.records import Verdict
-from treegen.spec import Fixture, Op, Threat, all_fixtures
+from treegen.spec import THREATS, Fixture, Op, Threat, all_fixtures
 
 OUT = REPO / "build" / "writeup"
 README = REPO / "README.md"
@@ -182,9 +185,7 @@ def counts(found: dict[VerdictKey, str], fixtures: list[Fixture], model: Model) 
     counted = {
         f.name
         for f in fixtures
-        if f.threat in model.threats
-        and f.request.op in model.ops
-        and not any(m.type in LEAKY_MOUNTS for m in f.mounts)
+        if f.threat in model.threats and f.request.op in model.ops and not leaky(f)
     }
     out: dict[tuple[str, str], dict[str, int]] = defaultdict(
         lambda: {"passed": 0, "judged": 0, "escaped": 0, "wrong_file": 0}
@@ -226,26 +227,54 @@ def tex(numbers: dict[str, dict]) -> str:
 # --- the headline table --------------------------------------------------------
 
 
+def span(values: list[int]) -> str:
+    """Return values as one number, or as the range they cover, with commas."""
+    lo, hi = min(values), max(values)
+    return f"{lo:,}" if lo == hi else f"{lo:,}–{hi:,}"
+
+
+def cell_legend(headers: list[dict]) -> str:
+    """Return what the headline cell's depth and working set mean, from the
+    cell as the sessions with these headers built it."""
+    cells = [
+        c for h in headers for c in h["cells"] if cell_name(c) == HEADLINE_CELL and not c["fixture"]
+    ]
+    ws = WorkingSet(cells[0]["working_set"])
+    cache = {h["pinned_to"]["caches"][ws.cache]["bytes"] for h in headers}
+    mib = span([b // 2**20 for b in cache])
+    return (
+        f"- {HEADLINE_CELL}: each request's path has {cells[0]['depth']} directories;"
+        f" the {span([c['requests'] for c in cells])} requests touch"
+        f" {span([c['entries'] for c in cells])} distinct entries, about {ws.times:g} × the pinned"
+        f" CPU's {mib} MiB {ws.cache} at {BYTES_PER_DENTRY} bytes an entry."
+    )
+
+
 def headline(
-    numbers: dict[str, dict], drivers: list[dict], timed: list[Path], checked: list[Path]
+    numbers: dict[str, dict],
+    drivers: list[dict],
+    timed: list[Path],
+    checked: list[Path],
+    headers: list[dict],
 ) -> str:
     """Return the README's table: each driver's strategies, with each one's
-    time per call as a multiple of its language's join in the headline cell,
-    and its correctness under each threat model. The -in-root strategies are
-    left out: they re-anchor an escape at the root instead of refusing it,
-    a choice of policy. Under the table is a legend that records how the
+    time per call as a multiple of its language's baseline in the headline cell,
+    and its correctness under each threat model. Where a strategy comes in
+    -beneath and -in-root forms, only the -in-root form is shown: the two
+    differ only in whether an escape is refused or kept to the root.
+    Under the table is a legend that records how the
     table was made and what its marks mean, and nothing more: the README's
     own text explains it."""
     cell = slug(HEADLINE_CELL)
     n = numbers
-    head = ["Language", "Strategy", "Time vs join"] + [m.title for m in MODELS.values()]
+    head = ["Language", "Strategy", "Time vs baseline"] + [m.title for m in MODELS.values()]
     out = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for d in drivers:
         name = d["name"]
         if name not in BASELINES:
             continue
         for strategy in d["strategies"]:
-            if strategy.endswith("-in-root"):
+            if strategy.endswith("-beneath"):
                 continue
             key = f"ratio/{HEADLINE_SWEEPS}/{name}/{strategy}/{HEADLINE_TARGET}/{cell}"
             if strategy == BASELINES[name]:
@@ -267,16 +296,75 @@ def headline(
                 )
             out.append("| " + " | ".join(row) + " |")
     stamps = ", ".join(f.stem.removeprefix("bench-") for f in timed)
+    baselines = ", ".join(
+        f"`{BASELINES[d['name']]}` for {d['name']}" for d in drivers if d["name"] in BASELINES
+    )
     out += [
         "",
-        f"- Time: per call, at {HEADLINE_CELL} on {HEADLINE_TARGET}, with a 95% t interval over"
-        f" the sessions that ran {HEADLINE_SWEEPS}.",
+        f"- Time: per call, at {HEADLINE_CELL} on {HEADLINE_TARGET}, as a multiple of the"
+        f" language's baseline ({baselines}), with a 95% t interval over the sessions that ran"
+        f" {HEADLINE_SWEEPS}.",
+        cell_legend(headers),
         f"- Correctness: fixtures passed / fixtures judged under each column's threat model,"
         f" without fixtures that mount {' or '.join(LEAKY_MOUNTS)} inside the root.",
         "- ✅ all passed; ⚠️ some failed, none escaped; 💥 some escaped the root.",
         f"- Sources, in results/sessions: {len(timed)} sessions ({stamps}) and all"
         f" {len(checked)} correctness checks.",
     ]
+    return "\n".join(out) + "\n"
+
+
+def leaky(f: Fixture) -> bool:
+    return any(m.type in LEAKY_MOUNTS for m in f.mounts)
+
+
+def hazard_numbers(fixtures: list[Fixture]) -> dict[str, dict]:
+    """Return how many hazards and fixtures there are, and how many fixtures
+    each hazard and each threat has."""
+    out = {"hazards": len({f.hazard for f in fixtures}), "fixtures": len(fixtures)}
+    for f in fixtures:
+        for k in (f"fixtures/hazard/{slug(f.hazard)}", f"fixtures/threat/{f.threat}"):
+            out[k] = out.get(k, 0) + 1
+    return {k: {"value": v, "text": str(v)} for k, v in out.items()}
+
+
+def hazards(fixtures: list[Fixture]) -> str:
+    """Return the README's table of hazards: a row for each hazard the
+    fixtures name, and a column for each threat, holding the hazard's
+    fixtures with that threat. Rows go from the hazards whose worst fixture
+    needs the least control to those that need the most, then by name."""
+    by: dict[str, dict[Threat, list[str]]] = defaultdict(lambda: defaultdict(list))
+    for f in sorted(fixtures, key=lambda f: f.name):
+        by[f.hazard][f.threat].append(f"`{f.name}`" + ("†" if leaky(f) else ""))
+
+    def worst(h: str) -> int:
+        return max(THREATS.index(t) for t in by[h])
+
+    head = ["Hazard", *THREATS]
+    out = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    for h in sorted(by, key=lambda h: (worst(h), h)):
+        out.append("| " + " | ".join([h, *(", ".join(by[h][t]) for t in THREATS)]) + " |")
+    out += [
+        "",
+        "- Columns: the least an attacker must control for the fixture to matter.",
+        f"- †: mounts {' or '.join(LEAKY_MOUNTS)} inside the root; not in the results table.",
+        f"- Source: the {len(fixtures)} fixtures in treegen/fixtures.",
+    ]
+    return "\n".join(out) + "\n"
+
+
+def strategies(drivers: list[dict]) -> str:
+    """Return the README's table of strategies: a row for each mechanism and a
+    column for each driver, holding the driver's strategies that use it, as
+    the driver itself lists them."""
+    head = ["Mechanism", *(d["name"] for d in drivers)]
+    out = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    for m in MECHANISMS:
+        cells = [
+            ", ".join(f"`{s}`" for s in d["strategies"] if d["mechanisms"][s] == m) for d in drivers
+        ]
+        out.append("| " + " | ".join([f"`{m}`", *cells]) + " |")
+    out += ["", "- Source: each driver's list of its strategies, in the benchmark sessions."]
     return "\n".join(out) + "\n"
 
 
@@ -333,10 +421,12 @@ def disagreements(
     return judged, found
 
 
-def gather() -> tuple[dict[str, dict], list[dict], list[Path], list[Path], list[Path]]:
+def gather() -> tuple[
+    dict[str, dict], list[dict], list[Path], list[Path], list[Path], list[Fixture]
+]:
     """Check the stored files, and return the numbers, the drivers the
     benchmark sessions ran, the files read, the sessions the headline table's
-    times come from, and the correctness checks. Stop the program, saying why,
+    times come from, the correctness checks and the fixtures. Stop the program, saying why,
     if the files don't tell one story."""
     bench_files = sorted(SESSIONS.glob("bench-*.jsonl"))
     check_files = sorted(SESSIONS.glob("check-*.jsonl"))
@@ -365,37 +455,48 @@ def gather() -> tuple[dict[str, dict], list[dict], list[Path], list[Path], list[
         numbers |= ratio_numbers(rows, ran)
         numbers[f"sessions/{ran}"] = {"value": len(group), "text": str(len(group))}
     numbers |= correctness_numbers(judged, fixtures)
+    numbers |= hazard_numbers(fixtures)
     timed = [f for f, r in zip(bench_files, benches, strict=True) if sweeps(r) == HEADLINE_SWEEPS]
-    return numbers, benches[-1][0]["drivers"], bench_files + check_files, timed, check_files
+    files = bench_files + check_files
+    return numbers, benches[-1][0]["drivers"], files, timed, check_files, fixtures
 
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="Build the write-up's numbers and tables.")
     mode = p.add_mutually_exclusive_group()
-    mode.add_argument("--readme", action="store_true", help="also update README.md's table")
-    mode.add_argument("--check", action="store_true", help="fail if README.md's table is stale")
+    mode.add_argument("--readme", action="store_true", help="also update README.md's tables")
+    mode.add_argument("--check", action="store_true", help="fail if README.md's tables are stale")
     p.add_argument("--out", type=Path, default=OUT, help=f"where to write them (default {OUT})")
     args = p.parse_args(argv)
-    numbers, drivers, files, timed, checked = gather()
-    table = headline(numbers, drivers, timed, checked)
+    numbers, drivers, files, timed, checked, fixtures = gather()
+    tables = {
+        "headline": headline(
+            numbers, drivers, timed, checked, [json.loads(f.open().readline()) for f in timed]
+        ),
+        "hazards": hazards(fixtures),
+        "strategies": strategies(drivers),
+    }
     if args.check or args.readme:
         text = README.read_text()
-        updated = splice(text, "headline", table)
+        updated = text
+        for name, table in tables.items():
+            updated = splice(updated, name, table)
         if args.check:
             if updated != text:
                 raise SystemExit(
-                    "README.md's table is out of date: run python -m analysis.writeup --readme"
+                    "README.md's tables are out of date: run python -m analysis.writeup --readme"
                 )
             return
         README.write_text(updated)
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "numbers.json").write_text(json.dumps(numbers, indent=1, sort_keys=True) + "\n")
     (args.out / "numbers.tex").write_text(tex(numbers))
-    (args.out / "headline.md").write_text(table)
+    for name, table in tables.items():
+        (args.out / f"{name}.md").write_text(table)
     (args.out / "SOURCES").write_text(
         "".join(f"{sha256(f)}  {f.relative_to(REPO)}\n" for f in files)
     )
-    print(f"wrote {len(numbers)} numbers and the headline table to {args.out}", file=sys.stderr)
+    print(f"wrote {len(numbers)} numbers and {len(tables)} tables to {args.out}", file=sys.stderr)
 
 
 if __name__ == "__main__":
