@@ -1,4 +1,57 @@
-# Path handling: correctness and cost
+# What is the cost of correct path handling?
+
+A Linux program has many options for how it works with and resolves paths.
+What does it mean to be correct, and how do implementation choices in path handling affect performance?
+Our analysis studies a variety of implementations in a variety of languages to determine their correctness and speed.
+
+We introduce [the five path resolution mechanisms](#path-resolution-mechanisms), the [hazards they confront](#hazards-make-path-resolution-difficult), and how correctly these strategies behave.
+Finally, we analyze their performance.
+
+## Path resolution mechanisms
+
+The core mechanism studied here is _path resolution relative to a root_.
+This is a problem found in web servers---translate `https://domain.com/path/to/file.html` to some `/var/www/path/to/file.html`---and containers---translate `/path/to/file` to some `/var/lib/container/image/path/to/file`.
+That is, the program has a designated, well known root path (`/var/www`, `/var/lib/container/image`).
+A _request_ asks for a path relative to that root (`/path/to/file.html`, `/path/to/file`).
+It is the program's job to either (a) identify the file that request should resolve to or (b) refuse to resolve the path (e.g., because it would escape the root).
+
+There are five fundamental mechanisms for path resolution:
+string concatenation (`concat`), 
+string manipulation of the path to a canonical form (`logical`),
+component-by-component resolution of the path (`resolve`),
+walking the path explicitly with file descriptors (`walk`),
+and the `openat2` system call introduced in 2020 (`openat2`).
+Finally, there is a hybrid sixth strategy, `openat2-walk`, which uses `openat2` when paths are under `PATH_MAX`, but falls back to `walk` when it encounters `ENAMETOOLONG`.
+
+## Hazards make path resolution difficult
+
+Any implementation must confront _hazards_ in the request (`../../../../etc/ssl/private/server.key`), in the tree (symlinks and magic links, paths longer than `PATH_MAX`), and in the system configuration (bind mounts, `/proc`).
+The mechanisms above confront these hazards differently---some better than others.
+
+<!-- writeup:hazards -->
+| Hazard | benign | request | tree | concurrent |
+|---|---|---|---|---|
+| Case and Unicode folding | `case-alias`, `case-alias-sensitive`, `unicode-alias`, `unicode-alias-sensitive` |  |  |  |
+| Errors read as "missing" | `permission-mid-path` |  |  |  |
+| Length limits | `over-long-path`, `over-long-path-dotdot` |  |  |  |
+| Missing tail | `missing-tail-dotdot` |  |  |  |
+| Mount points | `bind-mount`† |  |  |  |
+| .. escape | `dotdot-inside` | `dotdot-escape` |  |  |
+| Comparing paths as strings |  | `prefix-confusion` |  |  |
+| Joining onto an absolute path |  | `absolute-input` |  |  |
+| Dangling symlinks | `newfile-inside`, `write-new` |  | `dangling-relative-symlink-write`, `dangling-symlink-newfile`, `dangling-symlink-write` |  |
+| Hard links |  |  | `hard-link-out`, `hard-link-out-write` |  |
+| Magic links |  | `magic-link-exe`† | `magic-link`†, `magic-link-cwd`† |  |
+| Special files |  |  | `fifo-as-directory`, `fifo-read`, `fifo-trailing-slash`, `fifo-write` |  |
+| Symlink escape | `symlink-inside-absolute`, `symlink-inside-relative`, `write-existing`, `write-through-inside-link` |  | `dir-symlink-newfile-escape`, `dir-symlink-write-escape`, `relative-symlink-escape`, `symlink-escape`, `symlink-write-truncates-outside` |  |
+| Symlink hop limit | `symlink-chain-40` |  | `symlink-chain-41` |  |
+| Symlink loops |  |  | `symlink-loop`, `symlink-loop-mid-path` |  |
+| TOCTOU |  |  |  | `swap-race-dir-out-of-root`, `swap-race-dotdot`, `swap-race-last-component` |
+
+- Columns: the least an attacker must control for the fixture to matter.
+- †: mounts proc or bind inside the root; not in the results table.
+- Source: the 43 fixtures in treegen/fixtures.
+<!-- /writeup:hazards -->
 
 ## Results
 

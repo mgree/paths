@@ -148,3 +148,26 @@ def test_skips_and_other_root_shapes_are_not_counted():
     }
     got = writeup.counts(found, FIXTURES, writeup.MODELS["tree"])
     assert got["c", "s"] == {"passed": 1, "judged": 1, "escaped": 0, "wrong_file": 0}
+
+
+def test_hazards_put_each_fixture_once_under_its_hazard_and_threat():
+    fixtures = [*FIXTURES, fixture("other", "tree", hazard="g")]
+    rows = writeup.hazards(fixtures).splitlines()
+    head = [c.strip() for c in rows[0].strip("|").split("|")]
+    cells = {}
+    for row in rows[2:]:
+        if not row.startswith("|"):
+            break
+        hazard, *rest = (c.strip() for c in row.strip("|").split("|"))
+        for threat, cell in zip(head[1:], rest, strict=True):
+            for name in filter(None, cell.split(", ")):
+                assert name not in cells
+                cells[name] = (hazard, threat)
+    assert cells == {
+        "`benign-read`": ("h", "benign"),
+        "`request-read`": ("h", "request"),
+        "`tree-read`": ("h", "tree"),
+        "`tree-write`": ("h", "tree"),
+        "`proc`†": ("h", "request"),
+        "`other`": ("g", "tree"),
+    }
