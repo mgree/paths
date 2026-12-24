@@ -31,7 +31,10 @@ in its tooltip. The figures ratios-symlinks and ratios-dotdots draw the
 same way, from the sweeps of path-sweeps.toml, which run in sessions of
 their own: the newest such session in results/sessions, and every session
 that analysis.bootstrap would combine with it. The other figures draw one
-session and one driver, named with --driver.
+session and one driver, named with --driver. The figure cold-cache draws
+each strategy's time per call with a warm cache and with a cold one, from
+the sessions of harness.cold in results/sessions: the newest, and every
+other set up the same way.
 
 With no session named, the module draws the newest one in results/sessions
 with the depth sweep.
@@ -82,6 +85,7 @@ README_FIGURES = (
     "syscalls",
     "ratios-symlinks",
     "in-root-vs-beneath",
+    "cold-cache",
 )
 KEPT = REPO / "figures"
 # Where to look for counts. Sessions come first, so that where both hold a
@@ -1831,6 +1835,280 @@ def language_ratios(
 RATIO_DRAWS = 2_000
 
 
+# --- cold caches ---------------------------------------------------------------
+
+# The states a call's cache can be in, from the cheapest to the dearest: every
+# dentry, inode and page cached; nothing cached, with misses served from the
+# loop image's pages in the page cache; and nothing cached, with misses read
+# from the disk.
+CACHE_STATES = ["warm", "cold, buffered", "cold, direct I/O"]
+# The cache states' colors: orange for warm, and two blues for cold, the
+# lighter for buffered and the darker for direct I/O, which costs more.
+CACHE_COLORS = ["#f47230", "#6aabf1", "#1757ac"]
+COLD_DEPTH_SIZES = (12, 30, 64)
+COLD_WIDTH = 560
+# The height of one depth's sub-row, in pixels, and the gap between
+# strategies, as a fraction of a strategy's row.
+COLD_SUBROW = 9
+COLD_ROW_GAP = 0.35
+
+
+def cold_rows(sessions: list[tuple[list[dict], list[dict]]]) -> list[dict]:
+    """Return a row for each strategy at each depth in each cache state, from
+    sessions of harness.cold, each a pair of its direct I/O run and its
+    buffered run: the geometric mean of the calls in each session, pooled
+    as the geometric mean of the sessions', with a 95% t interval over the
+    sessions. Warm calls come from both runs of a session, since a warm pass
+    never reaches the loop device. A -in-root strategy with a -beneath twin
+    is left out, as is openat2-walk, as in the ratio figures."""
+    per_session = []
+    for direct, buffered in sessions:
+        logs: dict[tuple, list[tuple[float, int]]] = defaultdict(list)
+        for records, cold in ((direct, "cold, direct I/O"), (buffered, "cold, buffered")):
+            for r in records:
+                if r["kind"] != "pass" or r["failure"]:
+                    continue
+                hist = [b for o in r["outcomes"] for b in o["hist"]]
+                state = "warm" if r["cache"] == "warm" else cold
+                calls = sum(n for _, n in hist)
+                key = (r["driver"], r["strategy"], r["depth"], state)
+                logs[key].append((math.log(geomean(hist)), calls))
+        per_session.append(
+            {k: sum(m * n for m, n in v) / sum(n for _, n in v) for k, v in logs.items()}
+        )
+    shared = set.intersection(*(set(s) for s in per_session))
+    strategies = {(d, s) for d, s, _, _ in shared}
+    out = []
+    for driver, strategy, depth, state in sorted(shared):
+        twin = strategy.removesuffix("-in-root") + "-beneath"
+        if strategy.startswith("openat2-walk") or (
+            strategy.endswith("-in-root") and (driver, twin) in strategies
+        ):
+            continue
+        means = [s[(driver, strategy, depth, state)] for s in per_session]
+        m = sum(means) / len(means)
+        half = 0.0
+        if len(means) >= 2:
+            sd = math.sqrt(sum((v - m) ** 2 for v in means) / (len(means) - 1))
+            half = bootstrap.t_975(len(means) - 1) * sd / math.sqrt(len(means))
+        out.append(
+            {
+                "driver": driver,
+                "strategy": strategy,
+                "depth": depth,
+                "state": state,
+                "us": math.exp(m) / 1000,
+                "low": math.exp(m - half) / 1000,
+                "high": math.exp(m + half) / 1000,
+            }
+        )
+    return out
+
+
+def cold_ladders(sessions: list[tuple[list[dict], list[dict]]]) -> alt.VConcatChart:
+    """Return each strategy's time per call with a warm cache and with a cold
+    one, buffered and direct I/O, at each depth, from sessions of
+    harness.cold. Each strategy has a row, split into a sub-row per depth;
+    color gives the cache state and size the depth. A thin line joins each
+    sub-row's warm time to its direct I/O time, and each point's whisker is
+    its 95% t interval over the sessions. Every language's panel shares one
+    log scale, and its strategies run from the fastest warm at depth 16."""
+    picked = cold_rows(sessions)
+    depths = sorted({r["depth"] for r in picked})
+    scale, axis = _log_scale([r["low"] for r in picked] + [r["high"] for r in picked])
+    color = alt.Color(
+        "state:N",
+        scale=alt.Scale(domain=CACHE_STATES, range=CACHE_COLORS),
+        legend=alt.Legend(title="cache", orient="top", direction="horizontal"),
+    )
+    size = alt.Size(
+        "depth:O",
+        scale=alt.Scale(domain=depths, range=list(COLD_DEPTH_SIZES)),
+        legend=alt.Legend(title="depth", orient="top", direction="horizontal"),
+    )
+    y_offset = alt.YOffset("depth:O", scale=alt.Scale(domain=depths))
+    tooltip = [
+        "driver:N",
+        "strategy:N",
+        "depth:O",
+        "state:N",
+        alt.Tooltip("us:Q", format=".3~r", title="µs per call"),
+        alt.Tooltip("low:Q", format=".3~r", title="95% t interval from"),
+        alt.Tooltip("high:Q", format=".3~r", title="to"),
+    ]
+    middle = depths[len(depths) // 2]
+    panels = []
+    drivers = [d for d in BASELINES if any(r["driver"] == d for r in picked)]
+    for i, driver in enumerate(drivers):
+        mine = [r for r in picked if r["driver"] == driver]
+        order = sorted(
+            {r["strategy"] for r in mine},
+            key=lambda s: next(
+                r["us"]
+                for r in mine
+                if r["strategy"] == s and r["depth"] == middle and r["state"] == "warm"
+            ),
+        )
+        y = alt.Y(
+            "strategy:N",
+            sort=order,
+            scale=alt.Scale(paddingInner=COLD_ROW_GAP),
+            title=None,
+            axis=alt.Axis(grid=False),
+        )
+        last = i == len(drivers) - 1
+        # Only the bottom panel labels the shared axis. The error bars give it
+        # the same title, since a layer's own title would be added to it.
+        x_title = "time per call (µs)" if last else None
+        x = alt.X(
+            "us:Q",
+            scale=scale,
+            axis=alt.Axis(values=axis.values, format="~s", labels=last, ticks=last),
+            title=x_title,
+        )
+        spans = [
+            {
+                "strategy": s,
+                "depth": d,
+                "us": min(r["us"] for r in rs),
+                "top": max(r["us"] for r in rs),
+            }
+            for (s, d), rs in _group(mine, ("strategy", "depth")).items()
+        ]
+        join = (
+            alt.Chart(alt.Data(values=spans))
+            .mark_rule(color=RULE_INK, strokeWidth=1)
+            .encode(x=x, x2="top:Q", y=y, yOffset=y_offset)
+        )
+        whiskers = (
+            alt.Chart(alt.Data(values=mine))
+            .mark_errorbar(ticks=alt.MarkConfig(size=6), thickness=1.2)
+            .encode(
+                x=alt.X("low:Q", scale=scale, title=x_title),
+                x2="high:Q",
+                y=y,
+                yOffset=y_offset,
+                color=color,
+            )
+        )
+        points = (
+            alt.Chart(alt.Data(values=mine))
+            .mark_point(filled=True, opacity=1, stroke=BOX_FILL, strokeWidth=0.5)
+            .encode(x=x, y=y, yOffset=y_offset, color=color, size=size, tooltip=tooltip)
+        )
+        panels.append(
+            alt.layer(join, whiskers, points).properties(
+                width=COLD_WIDTH,
+                height=alt.Step(COLD_SUBROW),
+                title=alt.Title(driver, anchor="start"),
+            )
+        )
+    return (
+        alt.vconcat(*panels, spacing=14)
+        .resolve_scale(x="shared")
+        .properties(
+            title=alt.Title(
+                "Each strategy's time per call across different cache states and depths",
+                subtitle=[
+                    "ext4 in a loop image, remounted before each cold pass; time per call is"
+                    " the geometric mean of the calls",
+                    f"whiskers are 95% t intervals over {plural(len(sessions), 'session')};"
+                    " -in-root twins and openat2-walk are left out",
+                ],
+                anchor="start",
+            )
+        )
+    )
+
+
+def cold_problems(records: list[dict], direct_io: bool) -> list[str]:
+    """Return what keeps a run of harness.cold, in the loop mode direct_io
+    names, out of the figure: a dirty or unpinned run, one that stopped
+    early, the wrong loop mode, a failed pass, or, in a buffered run, a pass
+    that read from the disk under the image."""
+    header = records[0]
+    found = []
+    if header["dirty"]:
+        found.append("it ran from a tree with uncommitted changes")
+    if not header["machine"].get("pinned"):
+        found.append("it ran without bench mode's pinning")
+    if records[-1]["kind"] != "end":
+        found.append("it stopped before its end record")
+    if header["filesystem"]["loop"]["direct_io"] != direct_io:
+        found.append(f"its loop device has direct I/O {'off' if direct_io else 'on'}")
+    passes = [r for r in records if r["kind"] == "pass"]
+    failed = sum(1 for r in passes if r["failure"])
+    if failed:
+        found.append(f"{plural(failed, 'pass')} failed")
+    if not direct_io:
+        disk = sum(1 for r in passes if r["reads"]["outer"]["ios"])
+        if disk:
+            found.append(f"{plural(disk, 'pass')} read from the disk under the image")
+    return found
+
+
+def cold_setup(records: list[dict]) -> dict:
+    """Return what a run of harness.cold timed and how its machine and image
+    were set up, as bootstrap.setup does for a benchmark session. Of the
+    mount options, only noatime counts: the others a run mounts with
+    (nosuid, nodev, noexec) don't change how a path is looked up."""
+    header = records[0]
+    out: dict = {f"{d['name']} driver": d["sha256"] for d in header["drivers"]}
+    out |= {k: header["machine"].get(k) for k in bootstrap.MACHINE_FIELDS}
+    out["pinned_to"] = header["pinned_to"]
+    out["max_khz"] = next(
+        (r["before"]["max_khz"] for r in records if r["kind"] == "pass" and not r["failure"]),
+        None,
+    )
+    out["image"] = header["image"]
+    fs = header["filesystem"]
+    out["fstype"] = fs["fstype"]
+    out["noatime"] = "noatime" in fs["options"].split(",")
+    out["inode_readahead_blks"] = fs["inode_readahead_blks"]
+    out["options"] = header["options"]
+    return out
+
+
+# A run of harness.cold with direct I/O, and its buffered twin from the same
+# session.
+COLD_DIRECT = "cold-2*.jsonl"
+
+
+def buffered_twin(direct: Path) -> Path:
+    return direct.with_name(direct.name.replace("cold-", "cold-buffered-", 1))
+
+
+def cold_sessions() -> tuple[list[tuple[list[dict], list[dict]]], list[str]]:
+    """Return the newest session of harness.cold in SESSIONS, and every other
+    set up the same way, as pairs of their direct I/O and buffered runs, with
+    the sessions' names. Exit if a run in one of them doesn't qualify or has
+    no twin."""
+    found: list[tuple[str, list[dict], list[dict]]] = []
+    for direct in sorted(SESSIONS.glob(COLD_DIRECT)):
+        buffered = buffered_twin(direct)
+        if not buffered.exists():
+            raise SystemExit(f"{direct} has no buffered twin, {buffered.name}")
+        pair = []
+        for f, direct_io in ((direct, True), (buffered, False)):
+            records = [json.loads(line) for line in f.read_text().splitlines()]
+            why = cold_problems(records, direct_io)
+            if why:
+                raise SystemExit(f"{f} doesn't qualify:\n" + "\n".join(f"  {line}" for line in why))
+            pair.append(records)
+        found.append((direct.name.removeprefix("cold-").removesuffix(".jsonl"), *pair))
+    if not found:
+        return [], []
+    newest = found[-1]
+    same = [
+        s
+        for s in found
+        if not bootstrap.fields_that_differ(
+            [cold_setup(newest[1]), cold_setup(s[1]), cold_setup(s[2])], ["a", "b", "c"]
+        )
+    ]
+    return [(d, b) for _, d, b in same], [name for name, _, _ in same]
+
+
 def has_depth_sweep(session: Path) -> bool:
     """Return whether session timed the depth sweep, which most figures draw."""
     with session.open() as f:
@@ -2067,6 +2345,14 @@ def main(argv: list[str] | None = None) -> None:
             charts[name] = partial(
                 language_ratios, path_records, sweep_of, path_found, len(path_together)
             )
+    cold, cold_names = cold_sessions()
+    if not cold:
+        sources["sessions for cold caches"] = f"none in {SESSIONS}"
+    else:
+        sources["sessions for cold caches"] = (
+            f"{plural(len(cold), 'session')} with the same setup: " + ", ".join(cold_names)
+        )
+        charts["cold-cache"] = partial(cold_ladders, cold)
     # The names are right-aligned, so the paths after them line up.
     width = max(len(what) for what in sources) + 1
     for what, where in sources.items():
