@@ -1,7 +1,7 @@
 """This module holds what every results file the harness writes needs:
 where the files go, the commit they were made from, each driver's entry in
-the header, and writing a record. harness.bench and harness.syscalls use
-it."""
+the header, and writing a record. harness.bench, harness.syscalls and
+harness.cold use it."""
 
 from __future__ import annotations
 

@@ -87,3 +87,28 @@ def test_a_session_fails_if_bench_mode_doesnt_turn_off():
     steps, _, run, trees = fake(fail="off")
     assert session.session(STAMP, 3, SEED, SWEEPS, run, trees) == 1
     assert "harness.qualify" not in steps
+
+
+def test_a_cold_session_times_both_modes_inside_bench_mode():
+    _, commands, run, _ = fake()
+    assert session.cold_session(STAMP, run) == 0
+    timed = [c for c in commands if step(c) == "harness.cold"]
+    assert all(c[:2] == [session.BENCHMODE, "run"] for c in timed)
+    # One run reads the image from the disk and one from the page cache, and
+    # each writes its own file.
+    assert sorted("--buffered" in c for c in timed) == [False, True]
+    outs = {value(c, "--out") for c in timed}
+    assert len(outs) == 2 and all(STAMP in o for o in outs)
+
+
+@pytest.mark.parametrize("failing", [None, "on", "harness.cold"])
+def test_a_cold_session_always_turns_bench_mode_off(failing: str | None):
+    steps, _, run, _ = fake(fail=failing)
+    assert session.cold_session(STAMP, run) == (0 if failing is None else 1)
+    # off runs last whatever failed, and it also unmounts the cold image.
+    assert steps[-1] == "benchmode off"
+
+
+def test_a_cold_session_fails_if_bench_mode_doesnt_turn_off():
+    _, _, run, _ = fake(fail="off")
+    assert session.cold_session(STAMP, run) == 1

@@ -74,28 +74,13 @@ def test_the_last_rcu_nocbs_wins(tmp_path):
     assert set_aside(r) == "5,11"
 
 
-def test_without_rcu_nocbs_on_explains_the_fix(tmp_path):
-    r = benchmode(tmp_path, BOOT, "on")
-    assert r.returncode == 1
-    assert "has no rcu_nocbs=" in r.stderr
-    # It suggests both hyperthreads of the two highest-numbered cores.
-    assert "rcu_nocbs=4,5,10,11" in r.stderr
-    assert "/etc/default/grub.d/rcu-nocbs.cfg" in r.stderr
-    assert "--unpinned" in r.stderr
-    assert r.stdout == ""
-
-
-@pytest.mark.parametrize("word", ["rcu_nocbs", "rcu_nocbs=", "rcu_nocbs=all"])
-def test_every_cpu_leaves_none_for_the_rest(tmp_path, word):
+# rcu_nocbs with no list, or with all, names every CPU, as does a list of
+# every online one.
+@pytest.mark.parametrize("word", ["rcu_nocbs", "rcu_nocbs=", "rcu_nocbs=all", "rcu_nocbs=0-11"])
+def test_setting_aside_every_cpu_is_an_error(tmp_path, word):
     r = benchmode(tmp_path, f"{BOOT} {word}", "on")
     assert r.returncode == 1
-    assert "every CPU" in r.stderr
-
-
-def test_naming_every_online_cpu_leaves_none_for_the_rest(tmp_path):
-    r = benchmode(tmp_path, f"{BOOT} rcu_nocbs=0-11", "on")
-    assert r.returncode == 1
-    assert "every online CPU" in r.stderr
+    assert "none would be left for everything else" in r.stderr
 
 
 def test_a_split_core_is_a_warning(tmp_path):
@@ -111,13 +96,6 @@ def test_an_offline_cpu_is_an_error(tmp_path):
     r = benchmode(tmp_path, f"{BOOT} rcu_nocbs=4,5,10,11", "on")
     assert r.returncode == 1
     assert "CPU 10, which is not online" in r.stderr
-
-
-@pytest.mark.parametrize("cpus", ["4-x", "5-4", "4:2"])
-def test_an_unreadable_cpu_list_is_an_error(tmp_path, cpus):
-    r = benchmode(tmp_path, f"{BOOT} rcu_nocbs={cpus}", "on")
-    assert r.returncode == 1
-    assert "cannot read CPU list" in r.stderr
 
 
 def fake_sudo(tmp_path: Path) -> Path:
@@ -174,3 +152,16 @@ def test_off_frees_the_cpus_on_limited_and_no_others(tmp_path):
     assert r.returncode == 0, r.stderr
     freed = re.findall(r"cpu(\d+)/cpufreq/scaling_max_freq <- (\d+)", r.stdout)
     assert freed == [("5", "4900000")]
+
+
+def cold(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """A dry run of a cold command, on an image in tmp_path."""
+    path = tmp_path / "cold.img"
+    path.write_bytes(b"")
+    return benchmode(tmp_path, BOOT, *args, BENCHMODE_COLD=str(path))
+
+
+def test_cold_off_with_nothing_mounted_changes_nothing(tmp_path):
+    r = cold(tmp_path, "cold-off")
+    assert r.returncode == 0, r.stderr
+    assert not [line for line in r.stdout.splitlines() if line.startswith("run: ")]

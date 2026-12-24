@@ -5,8 +5,12 @@
 #
 #   tools/benchmode on             tune the machine and set CPUs aside
 #   tools/benchmode run -- CMD...  run CMD as you, on the set-aside CPUs
-#   tools/benchmode off            undo everything on did
-#   tools/benchmode --dry-run on|off|run ...
+#   tools/benchmode off            undo everything on did, and cold-off
+#   tools/benchmode cold-on [--buffered]
+#                                  mount build/cold.img at build/cold
+#   tools/benchmode cold-remount   unmount it and mount it again
+#   tools/benchmode cold-off       unmount it and detach its loop device
+#   tools/benchmode --dry-run on|off|run|cold-... ...
 #                                  check, and print what would be done
 #
 # Started without root, benchmode runs itself again with sudo, which asks for
@@ -35,10 +39,21 @@
 # as run --path, and CMD finds the same programs it would without benchmode,
 # such as cargo in ~/.cargo/bin. Started with sudo, run has only sudo's PATH.
 #
+# The cold commands are for harness.cold, which times strategies on cold
+# caches. It makes the filesystem image build/cold.img itself; cold-on
+# attaches it to a loop device, with direct I/O unless --buffered is given,
+# and mounts it at build/cold with noatime. Unmounting a filesystem evicts
+# its cached entries and blocks, so harness.cold runs cold-remount before each
+# pass. cold-off unmounts the image, detaches every loop device attached to
+# it, and removes build/cold. They don't need bench mode, and leave nothing
+# behind once cold-off has run: the mount point and the loop device are found
+# from the image's fixed path, not from a record of what cold-on did.
+#
 # --dry-run needs no root. It does all the parsing and checking, then prints
 # each command and file write instead of making it. BENCHMODE_CMDLINE and
 # BENCHMODE_SYS name a kernel command line file and a /sys tree to read in
-# place of the real ones, for tests.
+# place of the real ones, and BENCHMODE_COLD an image whose mount point is
+# beside it, for tests.
 
 set -euo pipefail
 
@@ -50,6 +65,10 @@ CGROUP=$CGROUP_ROOT/paths-bench
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PYTHON=${PYTHON:-$REPO/.venv/bin/python}
 SELF=$REPO/tools/benchmode
+COLD_IMAGE=${BENCHMODE_COLD:-$REPO/build/cold.img}
+COLD_MOUNT=${COLD_IMAGE%.img}
+# losetup is in sbin, which a user's PATH may not include.
+LOSETUP=$(PATH=$PATH:/usr/sbin:/sbin command -v losetup || echo losetup)
 DRY_RUN=0
 # The speed to fix the set-aside CPUs at, in kHz, from harness/BENCH_KHZ, which
 # harness/system.py reads too; harness.bench stops if the CPU isn't at it.
@@ -67,7 +86,8 @@ warn() {
 }
 
 usage() {
-    echo "usage: $NAME [--dry-run] on | off | run [--path PATH] -- CMD..." >&2
+    echo "usage: $NAME [--dry-run] on | off | run [--path PATH] -- CMD... |" \
+        "cold-on [--buffered] | cold-remount | cold-off" >&2
     exit 2
 }
 
@@ -287,11 +307,97 @@ cmd_on() {
     echo "$NAME: CPUs $BENCH are set aside; CPUs $OTHERS run everything else"
 }
 
-# Undo everything on did. If a step fails, still do the others, then exit with
-# status 1.
+# The loop devices attached to the cold image, one per line.
+cold_devices() {
+    [[ -e $COLD_IMAGE ]] || return 0
+    "$LOSETUP" --noheadings --output NAME --associated "$COLD_IMAGE"
+}
+
+# How many filesystems are mounted at the cold mount point. A second mount
+# stacked on the first would keep the filesystem alive through an unmount, so
+# nothing would be evicted.
+cold_mounts() {
+    # findmnt fails when it finds nothing, which here means none.
+    { findmnt --raw --noheadings --mountpoint "$COLD_MOUNT" || true; } | wc -l
+}
+
+cmd_cold_on() {
+    local dio=on
+    case ${1:-} in
+        "") ;;
+        --buffered) dio=off ;;
+        *) usage ;;
+    esac
+    [[ -f $COLD_IMAGE ]] || die "there is no image at $COLD_IMAGE; harness.cold makes it"
+    (($(cold_mounts) == 0)) || die "something is already mounted at $COLD_MOUNT; run cold-off first"
+    local attached
+    attached=$(cold_devices)
+    [[ -z $attached ]] || die "$COLD_IMAGE is already attached to ${attached//$'\n'/, }; run cold-off first"
+    local device=/dev/loopN
+    if ((DRY_RUN)); then
+        echo "run: $LOSETUP --find --show --direct-io=$dio $COLD_IMAGE"
+    else
+        device=$("$LOSETUP" --find --show --direct-io="$dio" "$COLD_IMAGE")
+        # The loop driver can fall back to buffered I/O, as when the image's
+        # filesystem can't do direct I/O, so check what it did.
+        local want=1 got
+        [[ $dio == on ]] || want=0
+        got=$(<"$SYS/block/${device#/dev/}/loop/dio")
+        if [[ $got != "$want" ]]; then
+            "$LOSETUP" --detach "$device"
+            die "$device has direct I/O $got, not $want, so it was detached"
+        fi
+    fi
+    act mkdir -p "$COLD_MOUNT"
+    act mount -t ext4 -o noatime "$device" "$COLD_MOUNT"
+    echo "$NAME: $COLD_IMAGE is mounted at $COLD_MOUNT from $device, with direct I/O $dio"
+}
+
+cmd_cold_remount() {
+    local mounts
+    mounts=$(cold_mounts)
+    ((mounts == 1)) || die "$COLD_MOUNT has $mounts filesystems mounted, not 1"
+    local device
+    device=$(findmnt --raw --noheadings --output SOURCE --mountpoint "$COLD_MOUNT")
+    act umount "$COLD_MOUNT"
+    act mount -t ext4 -o noatime "$device" "$COLD_MOUNT"
+}
+
+# Undo cold-on: unmount everything at the cold mount point, detach the image's
+# loop devices, and remove the mount point. Do nothing for what isn't there.
+# If a step fails, still do the others, then return 1.
+cold_off() {
+    local failed=0 device
+    if ((DRY_RUN)); then
+        (($(cold_mounts) == 0)) || act umount "$COLD_MOUNT"
+    else
+        while (($(cold_mounts) > 0)); do
+            umount "$COLD_MOUNT" || {
+                failed=1
+                break
+            }
+        done
+    fi
+    while read -r device; do
+        [[ -n $device ]] && { act "$LOSETUP" --detach "$device" || failed=1; }
+    done < <(cold_devices)
+    if [[ -d $COLD_MOUNT ]]; then
+        act rmdir "$COLD_MOUNT" || failed=1
+    fi
+    return "$failed"
+}
+
+cmd_cold_off() {
+    cold_off || die "could not undo everything cold-on did; fix the errors above and run cold-off again"
+    echo "$NAME: $COLD_IMAGE is unmounted and detached"
+}
+
+# Undo everything on did, and cold-on. If a step fails, still do the others,
+# then exit with status 1.
 cmd_off() {
     local online failed=0 no_turbo=$SYS/devices/system/cpu/intel_pstate/no_turbo
     online=$(<"$SYS/devices/system/cpu/online")
+    cold_off || failed=1
     act "$PYTHON" -m pyperf system reset || failed=1
     # While turbo is off, cpuinfo_max_freq gives the base frequency. Writing that
     # would leave the CPUs limited to it, and a later off would not recognize
@@ -361,7 +467,7 @@ if [[ ${1:-} == --dry-run ]]; then
     shift
 fi
 case ${1:-} in
-    on | off | run) ;;
+    on | off | run | cold-on | cold-remount | cold-off) ;;
     *) usage ;;
 esac
 if ((!DRY_RUN && EUID != 0)); then
@@ -378,4 +484,7 @@ case $1 in
     on) cmd_on ;;
     off) cmd_off ;;
     run) cmd_run "${@:2}" ;;
+    cold-on) cmd_cold_on "${@:2}" ;;
+    cold-remount) cmd_cold_remount ;;
+    cold-off) cmd_cold_off ;;
 esac

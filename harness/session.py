@@ -12,6 +12,14 @@ whether the timing qualifies. Its files share one timestamp:
 It times and counts the cells of sweeps.toml, unless --sweeps names another
 file, such as harness/path-sweeps.toml.
 
+With --cold, it times strategies on cold caches instead, with harness.cold,
+which makes its own trees and needs no correctness checks. It runs it twice:
+with the image read from the disk, and then with it read from the page cache,
+which measures the kernel's work on a miss without the disk's latency:
+
+    results/raw/cold-<time>.jsonl           harness.cold
+    results/raw/cold-buffered-<time>.jsonl  harness.cold --buffered
+
 It asks for sudo's password once, at the start, and renews sudo's timestamp
 every minute until it ends, so that bench mode can be turned on and off, and
 the timing started in it, without asking again hours later. sudo keeps a
@@ -155,6 +163,32 @@ def session(
     return run([python, "-m", "harness.qualify", str(timed)])
 
 
+def cold_session(stamp: str, run: Run = run) -> int:
+    """Make the cold-cache session whose files are named with stamp, and
+    return the exit status: 0 if every step succeeded."""
+    cold = [sys.executable, "-m", "harness.cold"]
+    steps = [
+        [BENCHMODE, "run", "--", *cold, "--out", str(results.RESULTS / f"cold-{stamp}.jsonl")],
+        [
+            BENCHMODE, "run", "--", *cold, "--buffered",
+            "--out", str(results.RESULTS / f"cold-buffered-{stamp}.jsonl"),
+        ],
+    ]  # fmt: skip
+    ok = False
+    # As in session, off runs even if on failed, and undoes whatever on did;
+    # it also unmounts harness.cold's image if harness.cold couldn't.
+    try:
+        ok = run([BENCHMODE, "on"]) == 0 and all(run(command) == 0 for command in steps)
+    finally:
+        if run([BENCHMODE, "off"]) != 0:
+            print(
+                "Bench mode may still be on; turn it off with 'tools/benchmode off'.",
+                file=sys.stderr,
+            )
+            ok = False
+    return 0 if ok else 1
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(
         description="Check, time and count every strategy, with one timestamp for all the files."
@@ -169,6 +203,9 @@ def main(argv: list[str] | None = None) -> None:
         default=trees.SWEEPS,
         help=f"the sweeps to run (default {trees.SWEEPS})",
     )
+    p.add_argument(
+        "--cold", action="store_true", help="time strategies on cold caches (harness.cold) instead"
+    )
     args = p.parse_args(argv)
     # The steps run from the repository root, so they need the full path. A
     # mistake in the file should stop the session now, not after the checks.
@@ -180,10 +217,16 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit("Bench mode is already on; turn it off with 'tools/benchmode off' first.")
     seed = args.seed if args.seed is not None else random.randrange(1, 1_000_000)
     stamp = system.utc_now().replace("-", "").replace(":", "")
-    print(f"session {stamp}, trees from seed {seed}", file=sys.stderr)
+    if args.cold:
+        print(f"cold session {stamp}", file=sys.stderr)
+    else:
+        print(f"session {stamp}, trees from seed {seed}", file=sys.stderr)
     results.RESULTS.mkdir(parents=True, exist_ok=True)
     with sudo_kept_alive():
-        status = session(stamp, args.runs, seed, sweeps_file)
+        if args.cold:
+            status = cold_session(stamp)
+        else:
+            status = session(stamp, args.runs, seed, sweeps_file)
     sys.exit(status)
 
 

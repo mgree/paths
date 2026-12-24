@@ -113,6 +113,14 @@ jobs:
       - name: System-call counts
         run: .venv/bin/python -m harness.syscalls --sweeps harness/quick-sweeps.toml
 
+      # The cold-cache timing mounts an image it makes, through benchmode and
+      # the runner's passwordless sudo. One short round checks that making,
+      # mounting and remounting the image works on another machine, and that
+      # every driver runs on it; the times themselves mean little here. The
+      # run exits 1 if any pass fails.
+      - name: Cold-cache timing
+        run: .venv/bin/python -m harness.cold --unpinned --rounds 1 --requests 20 --depth 4 --depth 16
+
       # Both suites exit 1 on a driver failure (a crash, a sanitizer or
       # valgrind report) or an attempt that timed out twice. The runner builds
       # the drivers itself.
