@@ -7,10 +7,13 @@ import os
 import pwd
 import re
 import subprocess
+from collections.abc import Generator
+from contextlib import contextmanager
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from harness import system
+from harness import cold, system
 
 BENCHMODE = Path(__file__).resolve().parents[1] / "benchmode"
 
@@ -154,7 +157,7 @@ def test_off_frees_the_cpus_on_limited_and_no_others(tmp_path):
     assert freed == [("5", "4900000")]
 
 
-def cold(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def cold_dry_run(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
     """A dry run of a cold command, on an image in tmp_path."""
     path = tmp_path / "cold.img"
     path.write_bytes(b"")
@@ -162,6 +165,87 @@ def cold(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def test_cold_off_with_nothing_mounted_changes_nothing(tmp_path):
-    r = cold(tmp_path, "cold-off")
+    r = cold_dry_run(tmp_path, "cold-off")
     assert r.returncode == 0, r.stderr
     assert not [line for line in r.stdout.splitlines() if line.startswith("run: ")]
+
+
+@contextmanager
+def helper(tmp_path: Path, directory: Path) -> Generator[subprocess.Popen[str]]:
+    """Run benchmode's cold helper as a dry run, serving the FIFOs in
+    directory, for an image in tmp_path, until leaving."""
+    image = tmp_path / "cold.img"
+    image.write_bytes(b"")
+    proc = subprocess.Popen(
+        [str(BENCHMODE), "--dry-run", "cold-serve", str(directory)],
+        env={**os.environ, "BENCHMODE_COLD": str(image)},
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        yield proc
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def fifos(directory: Path) -> Path:
+    directory.mkdir(mode=0o700)
+    for name in ("request", "reply"):
+        os.mkfifo(directory / name, 0o600)
+    return directory
+
+
+def ask(directory: Path, action: str) -> str:
+    return cold.ask_helper(directory, action, timedelta(seconds=10))
+
+
+def test_the_cold_helper_does_only_the_actions_it_names(tmp_path):
+    channel = fifos(tmp_path / "channel")
+    with helper(tmp_path, channel):
+        assert ask(channel, "off") == "ok"
+        # A line that isn't an action is refused whole: nothing in it runs.
+        marker = tmp_path / "ran"
+        assert ask(channel, f"off; touch {marker}") == "error: there is no such action"
+        assert ask(channel, "on --buffered") == "error: there is no such action"
+        assert not marker.exists()
+
+
+def test_the_cold_helper_reports_a_failed_action_as_an_error(tmp_path):
+    # Nothing is mounted, so a remount fails, and the reply must say so
+    # rather than ok.
+    channel = fifos(tmp_path / "channel")
+    with helper(tmp_path, channel):
+        assert ask(channel, "remount").startswith("error: ")
+
+
+@pytest.mark.parametrize("unsafe", ["others may write", "reply is a link"])
+def test_the_cold_helper_refuses_a_channel_others_could_change(tmp_path, unsafe):
+    channel = fifos(tmp_path / "channel")
+    if unsafe == "others may write":
+        channel.chmod(0o777)
+    else:
+        (channel / "reply").unlink()
+        os.mkfifo(tmp_path / "elsewhere", 0o600)
+        (channel / "reply").symlink_to(tmp_path / "elsewhere")
+    with helper(tmp_path, channel) as proc:
+        assert proc.wait(timeout=10) == 1
+        assert proc.stderr is not None
+        assert "benchmode:" in proc.stderr.read()
+
+
+def test_asking_a_helper_that_isnt_running_fails_instead_of_waiting(tmp_path):
+    channel = fifos(tmp_path / "channel")
+    with pytest.raises(SystemExit, match="isn't running"):
+        cold.ask_helper(channel, "off", timedelta(seconds=0.5))
+
+
+def test_run_cold_starts_the_helper_outside_the_cgroup_and_tells_cmd_where_it_is(tmp_path):
+    # The helper's mounts would otherwise run on the CPUs set aside for timing.
+    r = benchmode(tmp_path, f"{BOOT} rcu_nocbs=4,5", "run", "--cold", "--", "make")
+    assert r.returncode == 0, r.stderr
+    lines = r.stdout.splitlines()
+    serve = next(i for i, line in enumerate(lines) if "serve cold requests" in line)
+    join = next(i for i, line in enumerate(lines) if "cgroup.procs" in line)
+    assert serve < join
+    assert "BENCHMODE_COLD_HELPER=" in lines[-1]

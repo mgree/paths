@@ -168,9 +168,12 @@ def cold_session(stamp: str, run: Run = run) -> int:
     return the exit status: 0 if every step succeeded."""
     cold = [sys.executable, "-m", "harness.cold"]
     steps = [
-        [BENCHMODE, "run", "--", *cold, "--out", str(results.RESULTS / f"cold-{stamp}.jsonl")],
         [
-            BENCHMODE, "run", "--", *cold, "--buffered",
+            BENCHMODE, "run", "--cold", "--",
+            *cold, "--out", str(results.RESULTS / f"cold-{stamp}.jsonl"),
+        ],
+        [
+            BENCHMODE, "run", "--cold", "--", *cold, "--buffered",
             "--out", str(results.RESULTS / f"cold-buffered-{stamp}.jsonl"),
         ],
     ]  # fmt: skip

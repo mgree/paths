@@ -4,7 +4,8 @@
 # benchmode readies this machine for benchmarks, and puts it back afterward.
 #
 #   tools/benchmode on             tune the machine and set CPUs aside
-#   tools/benchmode run -- CMD...  run CMD as you, on the set-aside CPUs
+#   tools/benchmode run [--cold] -- CMD...
+#                                  run CMD as you, on the set-aside CPUs
 #   tools/benchmode off            undo everything on did, and cold-off
 #   tools/benchmode cold-on [--buffered]
 #                                  mount build/cold.img at build/cold
@@ -42,18 +43,33 @@
 # The cold commands are for harness.cold, which times strategies on cold
 # caches. It makes the filesystem image build/cold.img itself; cold-on
 # attaches it to a loop device, with direct I/O unless --buffered is given,
-# and mounts it at build/cold with noatime. Unmounting a filesystem evicts
-# its cached entries and blocks, so harness.cold runs cold-remount before each
-# pass. cold-off unmounts the image, detaches every loop device attached to
-# it, and removes build/cold. They don't need bench mode, and leave nothing
-# behind once cold-off has run: the mount point and the loop device are found
-# from the image's fixed path, not from a record of what cold-on did.
+# and mounts it at build/cold with noatime, nosuid, nodev and noexec.
+# Unmounting a filesystem evicts its cached entries and blocks, so
+# harness.cold runs cold-remount before each pass. cold-off unmounts the
+# image, detaches every loop device attached to it, and removes build/cold.
+# They don't need bench mode, and leave nothing behind once cold-off has run:
+# the mount point and the loop device are found from the image's fixed path,
+# not from a record of what cold-on did.
+#
+# harness.cold runs inside run, as the user, and needs root for each of
+# these. sudo would ask for a password there even if it had just been given
+# one, since sudo runs run's CMD on a terminal of its own, and keeps its
+# timestamps by terminal. So run --cold starts a helper as root first, which
+# does cold-on, cold-remount and cold-off when CMD asks, and stops it when
+# CMD exits. The helper serves only those, for this repository's image, which
+# is why the image's path can't be changed except in a dry run: a request is
+# one line naming an action, matched whole, and nothing in it becomes an
+# argument. CMD sends requests through two FIFOs in a directory that root
+# makes and only root can change, so that no one can put a link in a FIFO's
+# place and have root write through it; only the user CMD runs as can open
+# them. The helper starts before run joins the cgroup, so its mounts run on
+# the other CPUs. cold-serve DIR is the helper itself; run --cold starts it.
 #
 # --dry-run needs no root. It does all the parsing and checking, then prints
 # each command and file write instead of making it. BENCHMODE_CMDLINE and
 # BENCHMODE_SYS name a kernel command line file and a /sys tree to read in
 # place of the real ones, and BENCHMODE_COLD an image whose mount point is
-# beside it, for tests.
+# beside it, for tests; a run that isn't a dry run ignores BENCHMODE_COLD.
 
 set -euo pipefail
 
@@ -65,8 +81,11 @@ CGROUP=$CGROUP_ROOT/paths-bench
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PYTHON=${PYTHON:-$REPO/.venv/bin/python}
 SELF=$REPO/tools/benchmode
-COLD_IMAGE=${BENCHMODE_COLD:-$REPO/build/cold.img}
-COLD_MOUNT=${COLD_IMAGE%.img}
+# Set after the arguments are read, since only a dry run may change it.
+COLD_IMAGE=$REPO/build/cold.img
+COLD_MOUNT=
+# The image is the user's, so nothing on it may act with more privilege.
+COLD_OPTIONS=noatime,nosuid,nodev,noexec
 # losetup is in sbin, which a user's PATH may not include.
 LOSETUP=$(PATH=$PATH:/usr/sbin:/sbin command -v losetup || echo losetup)
 DRY_RUN=0
@@ -86,7 +105,7 @@ warn() {
 }
 
 usage() {
-    echo "usage: $NAME [--dry-run] on | off | run [--path PATH] -- CMD... |" \
+    echo "usage: $NAME [--dry-run] on | off | run [--path PATH] [--cold] -- CMD... |" \
         "cold-on [--buffered] | cold-remount | cold-off" >&2
     exit 2
 }
@@ -349,7 +368,7 @@ cmd_cold_on() {
         fi
     fi
     act mkdir -p "$COLD_MOUNT"
-    act mount -t ext4 -o noatime "$device" "$COLD_MOUNT"
+    act mount -t ext4 -o "$COLD_OPTIONS" "$device" "$COLD_MOUNT"
     echo "$NAME: $COLD_IMAGE is mounted at $COLD_MOUNT from $device, with direct I/O $dio"
 }
 
@@ -360,7 +379,7 @@ cmd_cold_remount() {
     local device
     device=$(findmnt --raw --noheadings --output SOURCE --mountpoint "$COLD_MOUNT")
     act umount "$COLD_MOUNT"
-    act mount -t ext4 -o noatime "$device" "$COLD_MOUNT"
+    act mount -t ext4 -o "$COLD_OPTIONS" "$device" "$COLD_MOUNT"
 }
 
 # Undo cold-on: unmount everything at the cold mount point, detach the image's
@@ -390,6 +409,49 @@ cold_off() {
 cmd_cold_off() {
     cold_off || die "could not undo everything cold-on did; fix the errors above and run cold-off again"
     echo "$NAME: $COLD_IMAGE is unmounted and detached"
+}
+
+# Serve harness.cold's requests from the FIFOs request and reply in dir, as
+# root, until killed: read a line from request, do the action it names if it
+# is one of the four below, and write ok, or error and why, to reply.
+cmd_cold_serve() {
+    (($# == 1)) || usage
+    local dir=$1 owner mode
+    # The directory must be this user's (root's, in a real run) and no one
+    # else's to change, and the FIFOs FIFOs and not links, so that what reply
+    # names can't be swapped for a file elsewhere.
+    owner=$(stat -c %u "$dir") mode=$(stat -c %a "$dir")
+    [[ $owner == "$EUID" ]] || die "$dir belongs to user $owner, not $EUID"
+    (((8#$mode & 8#022) == 0)) || die "$dir has mode $mode, which lets others change it"
+    local fifo
+    for fifo in request reply; do
+        [[ -p $dir/$fifo && ! -L $dir/$fifo ]] || die "$dir/$fifo isn't a FIFO"
+    done
+    # Each action runs as a benchmode of its own, so that it stops at its
+    # first failure, as set -e makes it, and its status says whether it did:
+    # run here, under a test of its status, set -e would be ignored.
+    local -a self=("$SELF")
+    ((!DRY_RUN)) || self+=(--dry-run)
+    local line out status
+    # Opened for reading and writing, so that a writer closing it isn't the
+    # end of the input.
+    exec 3<>"$dir/request"
+    while read -r line <&3; do
+        status=0
+        case $line in
+            on) out=$("${self[@]}" cold-on 2>&1) || status=$? ;;
+            on-buffered) out=$("${self[@]}" cold-on --buffered 2>&1) || status=$? ;;
+            remount) out=$("${self[@]}" cold-remount 2>&1) || status=$? ;;
+            off) out=$("${self[@]}" cold-off 2>&1) || status=$? ;;
+            *) out="there is no such action" status=1 ;;
+        esac
+        if ((status)); then
+            out="error: ${out//$'\n'/; }"
+        else
+            out=ok
+        fi
+        printf '%s\n' "$out" >"$dir/reply"
+    done
 }
 
 # Undo everything on did, and cold-on. If a step fails, still do the others,
@@ -429,12 +491,17 @@ cmd_off() {
 # Run CMD as the user who ran sudo, with that user's HOME, USER and LOGNAME,
 # and with the PATH given by --path, if any.
 cmd_run() {
-    local path=
-    if [[ ${1:-} == --path ]]; then
-        (($# >= 2)) || usage
-        path=$2
-        shift 2
-    fi
+    local path='' cold=0
+    while [[ ${1:-} == --path || ${1:-} == --cold ]]; do
+        if [[ $1 == --cold ]]; then
+            cold=1
+            shift
+        else
+            (($# >= 2)) || usage
+            path=$2
+            shift 2
+        fi
+    done
     [[ ${1:-} == -- ]] && shift
     (($# > 0)) || usage
     # A dry run without sudo shows CMD running as the user who ran benchmode,
@@ -458,16 +525,46 @@ cmd_run() {
     IFS=: read -r name _ _ _ _ home _ <<<"$entry"
     local -a environment=(HOME="$home" USER="$name" LOGNAME="$name")
     [[ -n $path ]] && environment+=(PATH="$path")
+    if ((!cold)); then
+        put "$CGROUP/cgroup.procs" $$
+        act exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- env "${environment[@]}" "$@"
+        return
+    fi
+    local dir=/tmp/benchmode-cold.XXXXXXXX helper
+    if ((DRY_RUN)); then
+        echo "run: serve cold requests from $dir as root"
+    else
+        dir=$(mktemp -d /tmp/benchmode-cold.XXXXXXXX)
+        # Others may reach the FIFOs, which only the user can open, but no one
+        # but root may add, remove or rename anything in the directory.
+        chmod 711 "$dir"
+        mkfifo -m 600 "$dir/request" "$dir/reply"
+        chown "$uid:$gid" "$dir/request" "$dir/reply"
+        "$SELF" cold-serve "$dir" &
+        helper=$!
+        # shellcheck disable=SC2064 # helper and dir are fixed now
+        trap "kill $helper 2>/dev/null; rm -rf '$dir'" EXIT
+    fi
+    environment+=(BENCHMODE_COLD_HELPER="$dir")
+    # Joining the cgroup only after the helper started leaves the helper, and
+    # the mounts it runs, outside it.
     put "$CGROUP/cgroup.procs" $$
-    act exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- env "${environment[@]}" "$@"
+    local status=0
+    act setpriv --reuid="$uid" --regid="$gid" --init-groups -- env "${environment[@]}" "$@" ||
+        status=$?
+    exit "$status"
 }
 
 if [[ ${1:-} == --dry-run ]]; then
     DRY_RUN=1
     shift
 fi
+if ((DRY_RUN)) && [[ -n ${BENCHMODE_COLD:-} ]]; then
+    COLD_IMAGE=$BENCHMODE_COLD
+fi
+COLD_MOUNT=${COLD_IMAGE%.img}
 case ${1:-} in
-    on | off | run | cold-on | cold-remount | cold-off) ;;
+    on | off | run | cold-on | cold-remount | cold-off | cold-serve) ;;
     *) usage ;;
 esac
 if ((!DRY_RUN && EUID != 0)); then
@@ -487,4 +584,5 @@ case $1 in
     cold-on) cmd_cold_on "${@:2}" ;;
     cold-remount) cmd_cold_remount ;;
     cold-off) cmd_cold_off ;;
+    cold-serve) cmd_cold_serve "${@:2}" ;;
 esac

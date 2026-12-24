@@ -6,7 +6,9 @@ The trees live on an ext4 filesystem of their own, in the image file
 build/cold.img, which this module makes at the start and deletes at the end.
 tools/benchmode attaches the image to a loop device and mounts it at
 build/cold (cold-on), remounts it (cold-remount), and unmounts and detaches it
-(cold-off), all as root, through sudo. Unmounting a filesystem evicts its
+(cold-off), all as root. Inside benchmode run --cold, this module asks the
+helper that run starts for each of these, through the FIFOs it names in
+BENCHMODE_COLD_HELPER; elsewhere, it runs benchmode through sudo. Unmounting a filesystem evicts its
 dentries, inodes and cached blocks, so a remount makes its trees cold again,
 and nothing else on the machine is disturbed.
 
@@ -43,11 +45,12 @@ order of the strategies rotates from round to round.
 
 Run it inside bench mode, as harness.bench is, or with --unpinned:
 
-    tools/benchmode run -- .venv/bin/python -m harness.cold
+    tools/benchmode run --cold -- .venv/bin/python -m harness.cold
 
-or let harness.session --cold turn bench mode on and off around it. It asks
-for sudo's password at the start if sudo needs one, and keeps sudo's
-timestamp fresh until it ends.
+or let harness.session --cold turn bench mode on and off around it. Run with
+--unpinned, outside bench mode, it uses sudo instead: it asks for sudo's
+password at the start if sudo needs one, and keeps sudo's timestamp fresh
+until it ends.
 
 The file starts with a header and ends with an end record. Each pass gets one
 record. The program exits with status 1 if any pass failed."""
@@ -55,17 +58,20 @@ record. The program exits with status 1 if any pass failed."""
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from datetime import timedelta
 from pathlib import Path
+from time import monotonic
 from typing import TextIO
 
 from harness import results, system
@@ -76,6 +82,19 @@ from protocol import client
 IMAGE = client.REPO / "build" / "cold.img"
 MOUNT = IMAGE.with_suffix("")
 BENCHMODE = str(client.REPO / "tools" / "benchmode")
+# Where benchmode run --cold says its helper's FIFOs are.
+HELPER = "BENCHMODE_COLD_HELPER"
+# The helper's name for each benchmode command this module needs.
+HELPER_ACTIONS = {
+    ("cold-on",): "on",
+    ("cold-on", "--buffered"): "on-buffered",
+    ("cold-remount",): "remount",
+    ("cold-off",): "off",
+}
+# How long the helper may take to start, and to mount or unmount the image.
+HELPER_TIMEOUT = timedelta(minutes=2)
+# How often to look for a helper that hasn't started yet, in seconds.
+HELPER_POLL = 0.05
 IMAGE_BYTES = 1 << 30
 MKE2FS_CONF = Path(__file__).with_name("mke2fs.conf")
 # The image's UUID, which also seeds the hash ext4 orders directory entries
@@ -162,11 +181,60 @@ def make_image(path: Path) -> dict:
 
 
 def benchmode(*args: str) -> None:
-    """Run tools/benchmode with args, as root through sudo, without letting
-    sudo ask for a password. Stop the program if it fails."""
+    """Run tools/benchmode with args as root: through the helper of benchmode
+    run --cold, if this process runs inside one, or else through sudo, without
+    letting sudo ask for a password. Stop the program if it fails."""
+    helper = os.environ.get(HELPER)
+    if helper:
+        reply = ask_helper(Path(helper), HELPER_ACTIONS[args], HELPER_TIMEOUT)
+        if reply != "ok":
+            raise SystemExit(f"benchmode {' '.join(args)} failed: {reply}")
+        return
     done = subprocess.run(["sudo", "-n", BENCHMODE, *args], capture_output=True, text=True)
     if done.returncode != 0:
         raise SystemExit(f"benchmode {' '.join(args)} failed: {done.stderr.strip()}")
+
+
+def ask_helper(directory: Path, action: str, timeout: timedelta) -> str:
+    """Ask the helper serving the FIFOs in directory to do action, and return
+    its reply: ok, or error and why. Stop the program if the helper isn't
+    there, or doesn't reply within timeout."""
+    deadline = monotonic() + timeout.total_seconds()
+    # The reply FIFO is open before the request goes, so the helper never
+    # waits for a reader. Opening it without blocking succeeds at once.
+    reply = os.open(directory / "reply", os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        # The helper holds the request FIFO open while it runs, so opening it
+        # without blocking fails with ENXIO only until the helper has started,
+        # which benchmode doesn't wait for, or once it has gone.
+        while True:
+            try:
+                request = os.open(directory / "request", os.O_WRONLY | os.O_NONBLOCK)
+                break
+            except OSError as e:
+                if e.errno != errno.ENXIO or monotonic() > deadline:
+                    raise SystemExit(
+                        f"benchmode's cold helper isn't running: {e.strerror}"
+                    ) from None
+                time.sleep(HELPER_POLL)
+        try:
+            os.write(request, f"{action}\n".encode())
+        finally:
+            os.close(request)
+        poller = select.poll()
+        poller.register(reply, select.POLLIN)
+        data = b""
+        while not data.endswith(b"\n"):
+            left = deadline - monotonic()
+            if left <= 0 or not poller.poll(left * 1000):
+                raise SystemExit(f"benchmode's cold helper didn't answer {action} in time")
+            chunk = os.read(reply, 4096)
+            if not chunk:  # the helper closed the reply without finishing it
+                break
+            data += chunk
+    finally:
+        os.close(reply)
+    return data.decode(errors="replace").strip()
 
 
 _OCTAL = re.compile(r"\\([0-7]{3})")
@@ -488,7 +556,10 @@ def main(argv: list[str] | None = None) -> None:
     # Imported here, since harness.session runs this module.
     from harness.session import sudo_kept_alive
 
-    with sudo_kept_alive(), ExitStack() as stack:
+    # Inside benchmode run --cold, its helper does what needs root, and sudo
+    # isn't wanted: it would ask for the password again.
+    needs_sudo = HELPER not in os.environ
+    with sudo_kept_alive() if needs_sudo else nullcontext(), ExitStack() as stack:
         # A run that was stopped can leave the image mounted.
         benchmode("cold-off")
         made = make_image(IMAGE)
