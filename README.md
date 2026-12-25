@@ -319,12 +319,12 @@ Some settings are particular to the laptop these results come from:
 
 Doing this work led to several contributions to open source software:
 
- - [A Linux kernel bug that led to spurious `ELOOP`s under mount contention](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=3b70f8e60547eda8f6198f10525964834d4e0481).
- - Several bugs in [pyperf](https://github.com/psf/pyperf):
+ - [A fix for a Linux kernel bug that led to spurious `ELOOP`s under mount contention](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=3b70f8e60547eda8f6198f10525964834d4e0481).
+ - Several bugfixes in [pyperf](https://github.com/psf/pyperf):
    + [#280 Skip unwritable IRQs instead of failing](https://github.com/psf/pyperf/pull/280)
    + [#281 Drop Linux version check](https://github.com/psf/pyperf/pull/281)
    + [#282 Don't print systemctl's error when irqbalance isn't installed](https://github.com/psf/pyperf/pull/282)
- - [A file descriptor leak in filepath-securejoin](https://github.com/cyphar/filepath-securejoin/pull/105) (not yet merged).
+ - [A fix for a file descriptor leak in filepath-securejoin](https://github.com/cyphar/filepath-securejoin/pull/105) (not yet merged).
  - [Faster and safer race checks in CPython's `shutil.rmtree()`](https://github.com/python/cpython/pull/164206) (not yet merged).
 
 # AI disclosure
